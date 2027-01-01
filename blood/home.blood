@@ -1,0 +1,369 @@
+/// The home screen (the chosen drive as a ring, every drive, recent folders) and the scan screen.
+namespace spacehunter
+
+const QUICK_H: f32 = 48.0
+const GAP: f32 = 12.0
+const PI: f32 = 3.1415927
+
+fn sin(a: f32) -> f32 { std.f32.sin(a) }
+fn cos(a: f32) -> f32 { std.f32.cos(a) }
+fn fract(x: f32) -> f32 { x - std.f32.floor(x) }
+
+/// A repeatable row of numbers from 0 to 1, for stars and rocks.
+struct Dice { seed: u32 }
+fn Dice.next(mut d: Dice) -> f32 {
+    d.seed = d.seed ^ (d.seed << 13)
+    d.seed = d.seed ^ (d.seed >> 17)
+    d.seed = d.seed ^ (d.seed << 5)
+    (d.seed % 10_000).to_f32() / 10_000.0
+}
+
+fn home_page(s: App, mut v: ui.View<Msg>) {
+    let h = s.body_h()
+    let left = clamp32(s.w * 0.36, 290.0, 560.0)
+    let w = s.w - EDGE * 2.0 - left - TILE_GAP
+    v.row("home", ui.Box { w: .Fill, h: .Fixed(h), gap: TILE_GAP, pad: ui.Insets.xy(EDGE, 0.0), style: v.style(ui.Style { bg: .Some(rgb(PANEL)), clip_children: true }) }) { mut v =>
+        ring_tile(s, mut v, left, h)
+        v.scroll("scroll", ui.Box { w: .Fixed(w), h: .Fill }) { mut v =>
+            v.col("column", ui.Box { w: .Fixed(w), h: .Hug }) { mut v => home_content(s, mut v, w, h) }
+        }
+    }
+}
+
+/// Free space on local drives: how many, how much, and how many are filling up. Cloud and network drives are not counted.
+fn totals(home: Home) -> (u64, u64, u64) {
+    let (n, free, full) = (0u64, 0u64, 0u64)
+    for d in home.drives {
+        if d.kind.remote() { continue }
+        let .Some(x) = d.space else { continue }
+        n += 1
+        free += x.1
+        if level(x.0, x.1) != Level.Normal { full += 1 }
+    }
+    (n, free, full)
+}
+
+/// The big tile: free space in total, and the chosen drive as a ring filled to its used share.
+fn ring_tile(s: App, mut v: ui.View<Msg>, w: f32, h: f32) {
+    v.stack("ring", ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { radius: 28.0, bg: .Some(rgb(CARD)), clip_children: true }) }) { mut v =>
+        let .Some(home) = s.home else {
+            let _ = paint_str(mut v, 28.0, 24.0, "Reading your drives…", strong(24.0), rgb(WEAK))
+            return
+        }
+        let (n, free, _) = totals(home)
+        if n == 0 { let _ = paint_str(mut v, 28.0, 24.0, "No local drives could be read", strong(20.0), rgb(TEXT)) } else {
+            let _ = paint_str(mut v, 28.0, 22.0, "${fmt_size(free)} free", strong(28.0), rgb(TEXT))
+            let _ = paint_str(mut v, 28.0, 58.0, "across $n local drive${if n == 1 { "" } else { "s" }}", strong(28.0), rgb(WEAK))
+        }
+        if home.drives.is_empty() { return }
+        let d = home.drives[chosen(s.path, home.drives)]
+        let (total, left) = match d.space { .Some(x) => x, .None => (0u64, 0u64) }
+        let used = pct_used(total, left)
+        v.describe_image("${fmt_size(free)} free across $n local drives. Drive ${d.letter()}: ${if total > 0 { "$used% used, ${fmt_size(left)} free" } else { "unavailable" }}")
+        let big = strong(if w < 400.0 { 30.0 } else { 40.0 })
+        let _ = paint_str(mut v, 28.0, h - 98.0, fit(mut v, "${d.letter()} ${if d.label == "" { d.kind.name() } else { d.label.clone() }}", font(15.0), w - 56.0, .End), font(15.0), rgb(WEAK))
+        let fw = paint_str(mut v, 28.0, h - 76.0, if total > 0 { "${fmt_size(left)} free" } else { "Unavailable" }, big, rgb(TEXT))
+        let of = "of ${fmt_size(total)}"
+        if total > 0 && fw + v.measure_text(of, font(14.0)) + 64.0 < w { let _ = paint_str(mut v, w - 28.0, h - 50.0, of, font(14.0), rgb(WEAK), 1) }
+        // The ring takes the room between the two texts.
+        let rx = min32((w - 56.0) / 2.0, (h - 226.0) / 1.62)
+        if rx < 50.0 { return }
+        let share = v.spring("share", if total > 0 { 1.0 - left.to_f32() / total.to_f32() } else { 0.0 }, motion.SETTLE)
+        let tall = rx * 1.62
+        v.col("at", ui.Box { w: .Fixed(w), h: .Hug, align: .Center, pad: ui.Insets { left: 0.0, top: 102.0 + (h - 210.0 - tall) / 2.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.stack("ring3d", ui.Box { w: .Fixed(rx * 2.0), h: .Fixed(tall) }) { mut v =>
+                ring(mut v, rx, clamp32(share, 0.0, 1.0), planet_color(d.letter()))
+                if total > 0 {
+                    v.col("text", ui.Box { w: .Fixed(rx * 2.0), h: .Fixed(rx * 1.42), align: .Center, justify: .Center }) { mut v =>
+                        text_in(mut v, "a", "$used%", strong(clamp32(rx * 0.16, 15.0, 32.0)), rgb(TEXT))
+                        if rx > 90.0 { label(mut v, "b", "used", 13.0, WEAK) }
+                    }
+                }
+            }
+            v.decorative()
+        }
+    }
+}
+
+/// Points around the ring: `used` of it first, from the upper right and clockwise, in RING_N steps that end exactly at the join.
+const RING_N: u64 = 60
+fn ring_angle(k: u64, used: f32) -> (f32, bool) {
+    let n = clamp32(std.f32.round(used * RING_N.to_f32()), if used > 0.0 { 1.0 } else { 0.0 }, if used < 1.0 { RING_N.to_f32() - 1.0 } else { RING_N.to_f32() })
+    let i = k.to_f32()
+    let turn = if i < n { used * i / n } else { used + (1.0 - used) * (i - n) / max32(RING_N.to_f32() - n, 1.0) }
+    (turn * PI * 2.0 - PI / 3.0, i < n)
+}
+
+/// How much the ring is flattened by looking at it from above.
+const FLAT: f32 = 0.68
+fn oval(cx: f32, cy: f32, r: f32, a: f32, drop: f32) -> ui.canvas.Pt { pt(cx + cos(a) * r, cy + sin(a) * r * FLAT + drop) }
+
+/// A thick ring seen from above: its walls, then its top. Lines over the triangles' edges hide the
+/// seams between them. Four layers, as a canvas holds 128 triangles and 256 lines.
+fn ring(mut v: ui.View<Msg>, rx: f32, used: f32, color: u32) {
+    let size = ui.Size { w: rx * 2.0, h: rx * 1.62 }
+    let (ro, ri, deep) = (rx - 1.5, rx * 0.63, rx * 0.24)
+    let (top, free, wall, free_wall) = (rgb(color), rgb(0x45454A), mix(color, BASE, 0.38), rgb(0x29292C))
+    let cy = ro * FLAT + 1.5
+    v.canvas("walls", size) { mut c, _ =>
+        for k in 0..RING_N {
+            let (a, on) = ring_angle(k, used)
+            let b = if k + 1 == RING_N { PI * 5.0 / 3.0 } else { ring_angle(k + 1, used).0 }
+            // The outside shows at the front, the inside at the back.
+            let r = if sin((a + b) / 2.0) > 0.0 { ro } else { ri }
+            let ink = if on { wall } else { free_wall }
+            c.tri_solid(oval(rx, cy, r, a, 0.0), oval(rx, cy, r, b, 0.0), oval(rx, cy, r, b, deep), ink, 0)
+            c.tri_solid(oval(rx, cy, r, a, 0.0), oval(rx, cy, r, b, deep), oval(rx, cy, r, a, deep), ink, 0)
+        }
+    }
+    v.canvas("wall seams", size) { mut c, _ =>
+        for k in 0..RING_N {
+            let (a, on) = ring_angle(k, used)
+            let b = if k + 1 == RING_N { PI * 5.0 / 3.0 } else { ring_angle(k + 1, used).0 }
+            let front = sin((a + b) / 2.0) > 0.0
+            let r = if front { ro } else { ri }
+            let p = pen(1.5, if on { wall } else { free_wall })
+            c.line(oval(rx, cy, r, b, 1.0), oval(rx, cy, r, b, deep - 1.0), p)
+            c.line(oval(rx, cy, r, a, 0.0), oval(rx, cy, r, b, deep), p)
+            if front { c.line(oval(rx, cy, ro - 0.5, a, deep), oval(rx, cy, ro - 0.5, b, deep), p) }
+        }
+    }
+    v.canvas("top", size) { mut c, _ =>
+        for k in 0..RING_N {
+            let (a, on) = ring_angle(k, used)
+            let b = if k + 1 == RING_N { PI * 5.0 / 3.0 } else { ring_angle(k + 1, used).0 }
+            let ink = if on { top } else { free }
+            c.tri_solid(oval(rx, cy, ri, a, 0.0), oval(rx, cy, ro, a, 0.0), oval(rx, cy, ro, b, 0.0), ink, 0)
+            c.tri_solid(oval(rx, cy, ri, a, 0.0), oval(rx, cy, ro, b, 0.0), oval(rx, cy, ri, b, 0.0), ink, 0)
+        }
+    }
+    v.canvas("top seams", size) { mut c, _ =>
+        for k in 0..RING_N {
+            let (a, on) = ring_angle(k, used)
+            let b = if k + 1 == RING_N { PI * 5.0 / 3.0 } else { ring_angle(k + 1, used).0 }
+            let p = pen(1.5, if on { top } else { free })
+            c.line(oval(rx, cy, ri + 1.0, b, 0.0), oval(rx, cy, ro - 1.0, b, 0.0), p)
+            c.line(oval(rx, cy, ri, a, 0.0), oval(rx, cy, ro, b, 0.0), p)
+            for r in [ri + 0.3, ro - 0.3] { c.line(oval(rx, cy, r, a, 0.0), oval(rx, cy, r, b, 0.0), p) }
+        }
+    }
+}
+
+fn section(mut v: ui.View<Msg>, name: str, more: str = "") {
+    v.row("h-$name", ui.Box { w: .Fill, h: .Fixed(34.0), gap: 8.0, pad: ui.Insets.xy(4.0, 2.0) }) { mut v =>
+        title(mut v, "t", name, 16.0)
+        if more != "" { label(mut v, "m", more, 16.0, WEAK) }
+    }
+}
+
+fn lines(n: u64, cols: u64) -> f32 { ((n + cols - 1) / cols).to_f32() }
+
+fn home_content(s: App, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let (cols, cw) = grid(w, 230.0, GAP)
+    let .Some(home) = s.home else {
+        section(mut v, "Drives")
+        v.row("blank", ui.Box { w: .Hug, h: .Hug, gap: GAP }) { mut v =>
+            for k in 0..std.num.min<u64>(cols, 3) { v.rect("c$k", ui.Box { w: .Fixed(cw), h: .Fixed(170.0), style: v.style(ui.Style { radius: CARD_R, bg: .Some(rgb(CARD)) }) }) }
+        }
+        return
+    }
+    if home.first_run {
+        label(mut v, "welcome", "Welcome to SpaceHunter. Pick a drive, then Scan, to see what's filling it.", 14.0, TEXT)
+        v.spacer("g0", .Fill, .Fixed(8.0))
+    }
+    let (n, _, full) = totals(home)
+    section(mut v, "Drives", if n == 0 { "" } else if full == 0 { "all have room" } else { "$full need${if full == 1 { "s" } else { "" }} attention" })
+    // The drive tiles stretch so the column ends level with the ring's tile.
+    let rest = 34.0 + (if home.first_run { 28.0 } else { 0.0 }) + (if s.admin_tip { 76.0 + GAP } else { 0.0 }) + (if home.quick.is_empty() { 0.0 } else { 42.0 + lines(home.quick.len(), cols) * (QUICK_H + GAP) })
+    let ch = clamp32((h - rest) / max32(lines(home.drives.len(), cols), 1.0) - GAP, 160.0, 214.0)
+    cards(s, mut v, 0, home.drives.len(), cols, cw, ch)
+    if s.admin_tip {
+        admin_card(mut v)
+        v.spacer("g2", .Fill, .Fixed(GAP))
+    }
+    if home.quick.len() > 0 {
+        v.spacer("g3", .Fill, .Fixed(4.0))
+        section(mut v, "Recent and quick access")
+        cards(s, mut v, 1, home.quick.len(), cols, cw, QUICK_H)
+    }
+}
+
+/// A grid of home cards: section 0 drives, 1 folders.
+fn cards(s: App, mut v: ui.View<Msg>, sec: u8, n: u64, cols: u64, cw: f32, ch: f32) {
+    for row in 0..(n + cols - 1) / cols {
+        v.row("sec$sec-$row", ui.Box { w: .Hug, h: .Fixed(ch), gap: GAP }) { mut v =>
+            for k in row * cols..std.num.min<u64>(row * cols + cols, n) { home_card(s, mut v, sec, k, n, cols, cw, ch) }
+        }
+        v.spacer("gap$sec-$row", .Fill, .Fixed(GAP))
+    }
+}
+
+fn home_card(s: App, mut v: ui.View<Msg>, sec: u8, k: u64, n: u64, cols: u64, cw: f32, ch: f32) {
+    let .Some(home) = s.home else { return }
+    let held = s.drag is .Some((a, b)) && a == sec && b == k
+    let target = s.drag is .Some((a, _)) && a == sec && !held && s.drop == k
+    v.stack_ix(k, ui.Box { w: .Fixed(cw), h: .Fixed(ch) }) { mut v =>
+        // The card's empty place while it is being dragged.
+        if held { paint_edge(mut v, 0.0, 0.0, cw, ch, rgb(LINE), 1.0, CARD_R) }
+        let able = sec == 1 || home.drives[k].space is .Some(_)
+        let hot = able && v.hover_within(v.scope_id())
+        let on = sec == 0 && chosen(s.path, home.drives) == k
+        let menu: Menu = if sec == 0 { .DriveCard(k) } else { .QuickCard(k) }
+        v.stack("card", ui.Box { w: .Fixed(cw), h: .Fixed(ch), style: v.style(ui.Style {
+            radius: CARD_R, bg: .Some(if hot || held { mix(RAISED, HOVER, if on { 0.5 } else { 0.0 }) } else { rgb(if on { RAISED } else { CARD }) }), border_w: if target { 2.0 } else { 1.5 }
+            border: .Some(if target { rgb(ACCENT) } else if on { rgb(planet_color(home.drives[k].letter())) } else { ui.Color.clear() }), opacity: if held { 0.55 } else { 1.0 }
+        }) }) { mut v =>
+            if able {
+                // The keyboard's way in; the pointer's press goes through the drag handler, which tells a click from a drag.
+                v.on_click(if sec == 0 { .PickDrive(home.drives[k].root.clone()) } else { .ScanPath(home.quick[k].path.clone()) })
+                if sec == 0 { v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "") }
+                v.cursor(.Pointer)
+            }
+            v.on_drag { e =>
+                // Which card is the pointer over, counted in whole cards from this one?
+                let dc = std.f32.floor((e.x - e.rect.x) / (cw + GAP)).to_i64() + (k % cols).to_i64()
+                let dr = std.f32.floor((e.y - e.rect.y) / (ch + GAP)).to_i64() + (k / cols).to_i64()
+                let over = if dc < 0 || dc >= cols.to_i64() || dr < 0 || (dr * cols.to_i64() + dc).to_u64() >= n { NO_IX } else { (dr * cols.to_i64() + dc).to_u64() }
+                .Some(Msg.Drag(sec, k, e.kind, e.dx, e.dy, over))
+            }
+            if sec == 0 { drive_card(home.drives[k], mut v, cw, ch) } else { quick_card(s, home.quick[k], mut v, cw, hot) }
+        }
+        v.on_input_masked(ui.InputMask.of(.Down), { move e => if able && e.kind is .Down { button: .Right, clicks: _ } { ui.Reply<Msg>.Send(.OpenMenu(menu, e.rect.x + e.x, e.rect.y + e.y)) } else { .Pass } })
+        let hint = if sec == 1 { "${mask(home.quick[k].path, s.hide)}\nClick to scan · drag to reorder · right-click for more" } else {
+            match home.drives[k].space {
+                .Some(x) => "${pct_used(x.0, x.1)}% used, ${fmt_size(x.1)} free\nClick to choose, double-click to scan · drag to reorder · right-click for more"
+                .None => "This drive is disconnected or can't be read"
+            }
+        }
+        if s.drag is .None { tip(mut v, hint, cw, ch) }
+    }
+}
+
+/// A drive: letter and name, free space, a bar for the used share, and its state in words.
+fn drive_card(d: Drive, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let lvl = d.level()
+    let words = match lvl { .Some(l) => l.words(), .None => "" }
+    let name = if d.label == "" { d.kind.name() } else { d.label.clone() }
+    let color = if d.space is .Some(_) { rgb(planet_color(d.letter())) } else { rgb(HOVER_EDGE) }
+    paint_disc(mut v, 26.0, 29.0, 6.0, color)
+    let lw = paint_str(mut v, 42.0, 18.5, d.letter(), strong(15.0), rgb(TEXT))
+    let sub = if d.label == "" { name.clone() } else { "$name · ${d.kind.name()}" }
+    let _ = paint_str(mut v, 48.0 + lw, 18.5, fit(mut v, if v.measure_text(sub, font(15.0)) > w - 68.0 - lw { name.clone() } else { sub }, font(15.0), w - 68.0 - lw, .End), font(15.0), rgb(WEAK))
+    let y = (18.5 + h - 38.0) / 2.0 - 16.0
+    let .Some(x) = d.space else {
+        let _ = paint_str(mut v, 20.0, y, "Unavailable", strong(24.0), rgb(WEAK))
+        let _ = paint_str(mut v, 20.0, h - 38.0, "Disconnected or unreadable", font(13.0), rgb(WEAK))
+        v.describe_label("Drive ${d.letter()}, $name, unavailable")
+        return
+    }
+    let used = pct_used(x.0, x.1)
+    let _ = paint_str(mut v, 20.0, y, fmt_size(x.1), strong(28.0), rgb(TEXT))
+    paint_box(mut v, 20.0, h - 62.0, w - 40.0, 10.0, rgb(HOVER), 5.0)
+    paint_box(mut v, 20.0, h - 62.0, max32((w - 40.0) * (1.0 - x.1.to_f32() / std.num.max<u64>(x.0, 1).to_f32()), 10.0), 10.0, color, 5.0)
+    let ww = if words == "" { 0.0 } else { paint_str(mut v, w - 20.0, h - 38.0, words, font(13.0), rgb(if lvl is .Some(.Red) { DANGER } else { WARN }), 1) }
+    let _ = paint_str(mut v, 20.0, h - 38.0, fit(mut v, "$used% of ${fmt_size(x.0)}", font(13.0), w - 46.0 - ww, .End), font(13.0), rgb(WEAK))
+    v.describe_label("Drive ${d.letter()}, $name, ${fmt_size(x.1)} free of ${fmt_size(x.0)}, $used% used${if words == "" { "" } else { ", $words" }}. Choose it, then Scan")
+}
+
+/// A folder in "Recent and quick access": its name, then size and age of its last scan (only if it had one).
+fn quick_card(s: App, q: Quick, mut v: ui.View<Msg>, w: f32, hot: bool) {
+    let meta = match q.last { .Some(x) => if hot { fmt_ago(s.now - x.1) } else { fmt_size(x.0) }, .None => "Not scanned" }
+    let mw = paint_str(mut v, w - 18.0, 14.0, meta, font(13.0), rgb(WEAK), 1)
+    let _ = paint_str(mut v, 46.0, 13.5, fit(mut v, mask(q.label, s.hide), font(14.0), w - 76.0 - mw, .End), font(14.0), rgb(TEXT))
+    v.describe_label("Scan folder ${q.label}")
+    v.row("icon", ui.Box { w: .Fixed(40.0), h: .Fixed(QUICK_H), align: .Center, pad: ui.Insets { left: 18.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => glyph(mut v, "g", .Folder, 18.0, rgb(if hot { TEXT } else { WEAK })) }
+}
+
+/// What administrator mode gives; shown until dismissed.
+fn admin_card(mut v: ui.View<Msg>) {
+    v.row("admin", ui.Box { w: .Fill, h: .Fixed(76.0), align: .Center, gap: 12.0, pad: ui.Insets { left: 18.0, top: 0.0, right: 14.0, bottom: 0.0 }, style: v.style(ui.Style { radius: CARD_R, bg: .Some(rgb(CARD)) }) }) { mut v =>
+        glyph(mut v, "i", .Bolt, 24.0, rgb(TEXT))
+        v.col("text", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            title(mut v, "a", "Scan whole drives much faster", 16.0)
+            v.text_box("b", "As administrator, SpaceHunter reads the drive's NTFS index directly.", .Fill, .Hug, v.style(ui.Style { font: font(12.5), color: .Some(rgb(WEAK)) }))
+        }
+        btn(mut v, "go", "Restart as admin", .Second, "Restarts SpaceHunter elevated. Windows asks for permission first", .Restart, true, CTRL_H, true)
+        icon_btn(mut v, "x", .Cross, "Dismiss administrator tip", "Dismiss: don't show this again", .None, .DismissTip, 28.0, true)
+    }
+}
+
+// ---------- scan screen ----------
+
+/// A map planet: full colour over a darker lower rim.
+pub fn map_planet(mut v: ui.View<Msg>, x: f32, y: f32, r: f32, col: ui.Color, fade: f32) {
+    paint_disc(mut v, x, y, r, ui.Color.mix_srgb(col, rgb(BASE), 0.45).scale_alpha(fade))
+    paint_disc(mut v, x, y - r * 0.045, r * 0.955, col.scale_alpha(fade))
+}
+
+/// While a scan runs from the home screen: the mascot searching a planet, progress and live counts.
+fn scan_screen(s: App, live: Live, mut v: ui.View<Msg>) {
+    let p = s.scan_id % 4
+    let n = live.scans[p].counts()
+    let run = s.ms - s.scan.start
+    // Reduced motion: time stays 0, so everything holds still.
+    let time: f32 = if s.still() { 0.0 } else { run.to_f32() / 1000.0 }
+    let w = min32(s.w - 48.0, 560.0)
+    v.col("scan", ui.Box { w: .Fill, h: .Fixed(s.body_h()), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(rgb(PANEL)) }) }) { mut v =>
+        v.stack("mascot", ui.Box { w: .Fixed(170.0), h: .Fixed(110.0) }) { mut v =>
+            let path = s.path.trim().clone()
+            map_planet(mut v, 85.0, 63.0, 40.0, rgb(planet_color(path)), 1.0)
+            let sweep = sin(time * 1.3)
+            let lx = 85.0 + sweep * 36.0
+            let ly = 57.0 - std.f32.abs(sin(time * 2.6)) * 5.0
+            if !s.still() {
+                for k in [0.0f32, 0.5f32] {
+                    let f = fract(time * 0.7 + k)
+                    let r = 18.0 + f * 30.0
+                    paint_edge(mut v, lx - r, ly - r, r * 2.0, r * 2.0, faded(ACCENT, 0.45 * (1.0 - f)), 1.5, r)
+                }
+            }
+            // The lens centre sits at 40.3% of mark-256.png.
+            v.row("at", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: max32(lx - 30.6, 0.0), top: max32(ly - 30.6, 0.0), right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.image_styled("logo", ui.Size { w: 76.0, h: 76.0 }, s.logo, v.style(ui.Style { rotation: sweep * 0.16, anchor_x: 0.403, anchor_y: 0.403 }))
+            }
+            v.decorative()
+        }
+        v.spacer("g0", .Fixed(1.0), .Fixed(18.0))
+        title(mut v, "t", "Scanning", 24.0)
+        text_in(mut v, "n", "${fmt_count(n.files)} files found", strong(18.0), rgb(TEXT))
+        label(mut v, "p", elide_left(mask(s.path.trim(), s.hide), 70), 13.5, WEAK)
+        v.spacer("g1", .Fixed(1.0), .Fixed(18.0))
+        v.col("card", ui.Box { w: .Fixed(w), h: .Hug, gap: 6.0, pad: ui.Insets.all(16.0), style: v.style(ui.Style { radius: CARD_R, bg: .Some(rgb(CARD)) }) }) { mut v =>
+            // Share of the drive's used space for a whole drive, else a sweep. Hard links and compressed files make the
+            // count overshoot, so near the end it sweeps too.
+            let frac = if s.scan_goal > 0 { n.bytes.to_f32() / s.scan_goal.to_f32() } else { 1.0 }
+            let known = frac < 0.97
+            v.row("top", ui.Box { h: .Hug }) { mut v =>
+                label(mut v, "l", if known { "Progress" } else if s.scan_goal > 0 { "Finishing up" } else { "Reading folders" }, 12.0, WEAK)
+                v.space()
+                if known { text_in(mut v, "pct", "${(frac * 100.0).to_u64()}%", strong(13.0), rgb(ACCENT)) }
+            }
+            v.stack("bar", ui.Box { h: .Fixed(8.0), style: v.style(ui.Style { bg: .Some(rgb(HOVER)), radius: 4.0, clip_children: true }) }) { mut v =>
+                if known { v.describe_range(frac * 100.0, 0.0, 100.0) }
+                let bw = w - 32.0
+                let (x, fw) = if known { (0.0f32, bw * v.spring("pct", frac, motion.SETTLE)) } else if s.still() { (0.0f32, bw) } else {
+                    let a = fract(time * 0.6) * 1.3 - 0.3
+                    (bw * max32(a, 0.0), bw * (min32(a + 0.3, 1.0) - max32(a, 0.0)))
+                }
+                paint_box(mut v, x, 0.0, fw, 8.0, if s.still() && !known { faded(ACCENT, 0.35) } else { rgb(planet_color(s.path)) }, 4.0)
+                if !s.still() {
+                    let sx = x + fw * fract(time * 0.8)
+                    let a = max32(sx - 12.0, x)
+                    paint_box(mut v, a, 0.0, min32(sx + 12.0, x + fw) - a, 8.0, faded(WHITE, 0.16), 4.0)
+                }
+            }
+            v.spacer("g", .Fill, .Fixed(8.0))
+            v.row("counts", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+                for (name, value) in [("Folders scanned", fmt_count(n.dirs)), ("Data analysed", fmt_size(n.bytes)), ("Elapsed", fmt_elapsed((run / 1000).to_u64()))] {
+                    v.col(name, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                        label(mut v, "a", name, 12.0, WEAK)
+                        text_in(mut v, "b", value, strong(18.0), rgb(TEXT))
+                    }
+                }
+            }
+            if n.errors > 0 { label(mut v, "errors", "${fmt_count(n.errors)} unreadable so far", 12.0, WARN) }
+        }
+        v.spacer("g2", .Fixed(1.0), .Fixed(14.0))
+        btn(mut v, "cancel", "Cancel scan", .Second, "Stop the scan", .CancelScan)
+    }
+}

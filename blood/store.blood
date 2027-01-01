@@ -1,0 +1,171 @@
+/// The small files SpaceHunter keeps in %APPDATA%\SpaceHunter (shared with the Rust version: same names, same lines),
+/// and the home screen data read from them and from the drives. Writes are best effort: a failure only loses a preference.
+namespace spacehunter
+
+pub fn app_file(name: str) -> Option<str> needs { Win } {
+    let .Some(dir) = env_var("APPDATA") else { return .None }
+    .Some("${trim_sep(dir)}\\SpaceHunter\\$name")
+}
+
+pub fn has_app_file(name: str) -> bool needs { Win } {
+    let .Some(f) = app_file(name) else { return false }
+    path_exists(f)
+}
+
+pub fn write_app_file(name: str, text: str) needs { Win, std.sys.Fs } {
+    let .Some(f) = app_file(name) else { return }
+    let _ = try std.sys.Fs.create_dir(parent_of(f))
+    let _ = try std.sys.Fs.write_atomic(f, text)
+}
+
+/// A setting that is on while its marker file exists.
+pub fn set_marker(name: str, on: bool) needs { std.sys.Fs, Win } {
+    if on { write_app_file(name, "") } else if app_file(name) is .Some(f) { let _ = Win.delete_file(wide(f)) }
+}
+
+/// The lines of a list in the app folder: recent.txt (scans), snapshots.txt and so on.
+pub fn load_list(name: str) -> Vec<str> needs { Win, std.sys.Fs } {
+    let out: Vec<str> = []
+    let .Some(f) = app_file(name) else { return out }
+    let .Some(b) = (try std.sys.Fs.read(f)).ok() else { return out }
+    let text = std.text.from_utf8_lossy(b.view_of())
+    for line in text.split("\n") {
+        let l = if line.ends_with("\r") { line[0..line.len() - 1].clone() } else { line.clone() }
+        if l != "" { out.push(l) }
+    }
+    out
+}
+
+/// Lines may carry tab-separated details after the path; the path alone identifies them.
+pub fn field(line: str, k: u64) -> str {
+    let i: u64 = 0
+    for part in line.split("\t") {
+        if i == k { return part.clone() }
+        i += 1
+    }
+    ""
+}
+
+/// A whole number, or None.
+pub fn whole(s: str) -> Option<i64> {
+    let n = std.num.parse_i64(s) catch { _ => return .None }
+    .Some(n)
+}
+
+/// Moves `line` to the front of the list (max 5) and saves it.
+pub fn remember(name: str, line: str) needs { Win, std.sys.Fs } {
+    let out: Vec<str> = [line.clone()]
+    for l in load_list(name) {
+        if out.len() < 5 && !same_path(field(l, 0), field(line, 0)) { out.push(l.clone()) }
+    }
+    write_app_file(name, std.text.join(out, "\n"))
+}
+
+/// Folders removed from "Recent and quick access" (home-hidden.txt). Scanning one brings it back.
+pub fn set_home_hidden(path: str, hide: bool) needs { Win, std.sys.Fs } {
+    let before = load_list("home-hidden.txt")
+    let after: Vec<str> = [l.clone() for l in before if !same_path(l, path)]
+    if !hide && after.len() == before.len() { return }
+    if hide { after.push(path.clone()) }
+    write_app_file("home-hidden.txt", std.text.join(after, "\n"))
+}
+
+// ---------- home screen ----------
+
+/// Everything the home screen shows, gathered on a worker: a disconnected network drive can block for seconds.
+pub struct Home {
+    pub drives: Vec<Drive>
+    pub quick: Vec<Quick>
+    /// No finished scan yet: show the welcome line.
+    pub first_run: bool
+}
+
+fn drive_info(root: str) -> Drive needs { Win } {
+    let label = match volume_info(root) { .Some(v) => v.0.clone(), .None => "" }
+    let system = same_path(env_var("SystemDrive") ?? "", root)
+    let t = drive_type(root)
+    let kind: DriveKind = if t == 4 { .Network } else if t == 5 { .Optical } else if is_cloud_label(label) { .Cloud } else if system { .System }
+        else if t == 2 { .External } else if t == 3 {
+            match bus_type(root) {
+                .Some(7 | 4 | 0xC | 0xD) => .External
+                .Some(_) => .Internal
+                .None => .Generic // no disk behind it and no known cloud label
+            }
+        } else { .Generic }
+    Drive { root: root.clone(), label, kind, space: disk_space(root) }
+}
+
+/// A finished scan from recent.txt: "path<TAB>bytes<TAB>unix seconds". Older plain-path lines are skipped, so no size
+/// or date is ever made up.
+pub fn recent_scans() -> Vec<(str, u64, i64)> needs { Win, std.sys.Fs } {
+    let out: Vec<(str, u64, i64)> = []
+    for l in load_list("recent.txt") {
+        let .Some(bytes) = whole(field(l, 1)) else { continue }
+        let .Some(at) = whole(field(l, 2)) else { continue }
+        out.push((field(l, 0), bytes.to_u64(), at))
+    }
+    out
+}
+
+pub fn load_home() -> Home needs { Win, std.sys.Fs } {
+    let drives: Vec<Drive> = []
+    for c in 0..26u8 {
+        let root = ""
+        std.text.push_char(mut root, std.text.Char(65 + c.to_u32()))
+        root.push(":\\")
+        if path_exists(root) { drives.push(drive_info(root)) }
+    }
+    sort_drives(mut drives)
+    let recent = recent_scans()
+    let hidden = load_list("home-hidden.txt")
+    let quick: Vec<Quick> = []
+    if env_var("USERPROFILE") is .Some(home) {
+        for name in ["Desktop", "Documents", "Downloads"] {
+            let path = join(home, name)
+            if !is_dir(path) || listed(hidden, path) { continue }
+            let last: Option<(u64, i64)> = .None
+            for r in recent { if last is .None && same_path(r.0, path) { last = .Some((r.1, r.2)) } }
+            quick.push(Quick { label: name.clone(), path, last })
+        }
+    }
+    // Then recent scans of other folders (drive roots already have their card), up to 9 entries in all.
+    for r in recent {
+        if quick.len() >= 9 { break }
+        if is_drive(r.0) || listed(hidden, r.0) || quick.find_index({ q => same_path(q.path, r.0) }) is .Some(_) || !is_dir(r.0) { continue }
+        quick.push(Quick { label: leaf(r.0), path: r.0.clone(), last: .Some((r.1, r.2)) })
+    }
+    let dorder = load_list("drive-order.txt")
+    let qorder = load_list("quick-order.txt")
+    drives.sort_by({ (a: Drive, b: Drive) -> std.Ordering => order_of(dorder, a.root).cmp(order_of(dorder, b.root)) })
+    quick.sort_by({ (a: Quick, b: Quick) -> std.Ordering => order_of(qorder, a.path).cmp(order_of(qorder, b.path)) })
+    Home { drives, quick, first_run: load_list("recent.txt").is_empty() }
+}
+fn listed(v: Vec<str>, path: str) -> bool { v.find_index({ x => same_path(x, path) }) is .Some(_) }
+
+// ---------- automatic snapshots ----------
+
+/// This folder's automatic snapshots, newest first: (scan time, file).
+pub fn auto_snapshots(root: str) -> Vec<(i64, str)> needs { Win } {
+    let out: Vec<(i64, str)> = []
+    let .Some(dir) = app_file("snapshots") else { return out }
+    let prefix = "${snap_key(root)}-"
+    let .Some(all) = (try enumerate(dir)).ok() else { return out }
+    for e in all {
+        if !e.name.starts_with(prefix) || !e.name.ends_with(".shs") { continue }
+        let .Some(at) = whole(e.name[prefix.len()..e.name.len() - 4]) else { continue }
+        out.push((at, join(dir, e.name)))
+    }
+    out.sort_by({ (a: (i64, str), b: (i64, str)) -> std.Ordering => b.0.cmp(a.0) })
+    out
+}
+
+/// Saves a folders-only snapshot and drops the oldest beyond `keep`.
+pub fn save_auto_snapshot(t: Tree, keep: u64) needs { Win, std.sys.Fs } {
+    let .Some(dir) = app_file("snapshots") else { return }
+    let _ = try std.sys.Fs.create_dir(parent_of(dir))
+    let _ = try std.sys.Fs.create_dir(dir)
+    let root = t.name(0).to_owned()
+    if (try save_tree(t.folders_only(), join(dir, "${snap_key(root)}-${t.scanned_at}.shs"))).ok() is .None { return }
+    let all = auto_snapshots(root)
+    for k in keep..std.num.max<u64>(all.len(), keep) { let _ = Win.delete_file(wide(all[k].1)) } // only our own files in the app folder
+}

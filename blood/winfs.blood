@@ -1,0 +1,295 @@
+/// Windows bulk directory listing via NtQueryDirectoryFile: one syscall returns
+/// up to 64 KiB of entries with size, allocation size, times and attributes, so
+/// no file is ever opened or stat'ed on its own.
+namespace spacehunter
+
+/// A pointer or kernel object; `Option<WinAddr>.None` is NULL.
+@derive(Copy) @repr(transparent) pub struct WinAddr { priv addr: u64 }
+
+@derive(Copy) @repr(C) pub struct IoStatus { pub status: u64 = 0, pub information: u64 = 0 }
+
+/// BY_HANDLE_FILE_INFORMATION
+@derive(Copy) @repr(C) pub struct FileInfo {
+    pub attrs: u32 = 0
+    pub times: [u32; 6] = [0; 6]
+    pub volume: u32 = 0
+    pub size_high: u32 = 0
+    pub size_low: u32 = 0
+    pub links: u32 = 0
+    pub index_high: u32 = 0
+    pub index_low: u32 = 0
+}
+
+/// SHFILEOPSTRUCTW
+@derive(Copy) @repr(C) pub struct ShellOp {
+    pub hwnd: u64 = 0
+    pub func: u32
+    pub files: u64
+    pub to: u64 = 0
+    pub flags: u16
+    pub aborted: i32 = 0
+    pub mappings: u64 = 0
+    pub title: u64 = 0
+}
+
+/// Unix seconds of the FILETIME at times[k..k + 2].
+pub fn FileInfo.time(i: FileInfo, k: u64) -> i64 { filetime((i.times[k].to_u64() | (i.times[k + 1].to_u64() << 32)).to_i64()) }
+
+pub shareable extern service Win {
+    fn create_file(@ptr path: [u16], access: u32, share: u32, sec: Option<WinAddr>, disp: u32, flags: u32, template: u64) -> u64 = "CreateFileW"
+    fn close(h: u64) -> i32 = "CloseHandle"
+    fn last_error() -> u32 = "GetLastError"
+    fn query_dir(h: u64, event: u64, apc: Option<WinAddr>, ctx: Option<WinAddr>, mut st: IoStatus, @ptr mut buf: [u8], len: u32, class: u32, single: u8, mask: Option<WinAddr>, restart: u8) -> i32 = "NtQueryDirectoryFile"
+    fn nt_to_dos(status: i32) -> u32 = "RtlNtStatusToDosError"
+    fn disk_free(@ptr path: [u16], mut avail: u64, mut total: u64, mut free: u64) -> i32 = "GetDiskFreeSpaceExW"
+    fn volume_info(@ptr root: [u16], @ptr mut label: [u16], label_len: u32, serial: Option<WinAddr>, max: Option<WinAddr>, flags: Option<WinAddr>, @ptr mut fs: [u16], fs_len: u32) -> i32 = "GetVolumeInformationW"
+    fn drive_type(@ptr root: [u16]) -> u32 = "GetDriveTypeW"
+    fn volume_path(@ptr path: [u16], @ptr mut out: [u16], len: u32) -> i32 = "GetVolumePathNameW"
+    fn volume_name(@ptr mount: [u16], @ptr mut out: [u16], len: u32) -> i32 = "GetVolumeNameForVolumeMountPointW"
+    fn io_control(h: u64, code: u32, @ptr input: Option<[u8]>, in_len: u32, @ptr mut out: [u8], out_len: u32, mut got: u32, overlapped: Option<WinAddr>) -> i32 = "DeviceIoControl"
+    fn full_path(@ptr path: [u16], len: u32, @ptr mut out: [u16], part: Option<WinAddr>) -> u32 = "GetFullPathNameW"
+    fn file_info(h: u64, mut info: FileInfo) -> i32 = "GetFileInformationByHandle"
+    fn read_file(h: u64, @ptr mut buf: [u8], len: u32, mut got: u32, overlapped: Option<WinAddr>) -> i32 = "ReadFile"
+    fn seek(h: u64, dist: i64, mut pos: i64, method: u32) -> i32 = "SetFilePointerEx"
+    fn attributes(@ptr path: [u16]) -> u32 = "GetFileAttributesW"
+    fn set_attributes(@ptr path: [u16], attrs: u32) -> i32 = "SetFileAttributesW"
+    fn write_file(h: u64, @ptr buf: [u8], len: u32, mut put: u32, overlapped: Option<WinAddr>) -> i32 = "WriteFile"
+    fn delete_file(@ptr path: [u16]) -> i32 = "DeleteFileW"
+    fn remove_dir(@ptr path: [u16]) -> i32 = "RemoveDirectoryW"
+    fn move_file(@ptr old: [u16], @ptr new: [u16], flags: u32) -> i32 = "MoveFileExW"
+    fn reg_dword(root: u64, @ptr key: [u16], @ptr value: [u16], flags: u32, kind: Option<WinAddr>, mut data: u32, mut len: u32) -> i32 = "RegGetValueW"
+    fn process() -> u64 = "GetCurrentProcess"
+    fn open_token(process: u64, access: u32, mut token: u64) -> i32 = "OpenProcessToken"
+    fn token_info(token: u64, class: u32, @ptr mut buf: [u8], len: u32, mut got: u32) -> i32 = "GetTokenInformation"
+    fn local_alloc(flags: u32, len: u64) -> u64 = "LocalAlloc"
+    fn local_free(p: u64) -> u64 = "LocalFree"
+    fn copy_in(to: u64, @ptr src: [u16], len: u64) = "RtlMoveMemory"
+    fn shell_op(mut op: ShellOp) -> i32 = "SHFileOperationW"
+    fn empty_bin(hwnd: Option<WinAddr>, @ptr root: [u16], flags: u32) -> i32 = "SHEmptyRecycleBinW"
+    fn shell_changed(event: i32, flags: u32, @ptr path: [u16], other: Option<WinAddr>) = "SHChangeNotify"
+    fn shell_execute(hwnd: Option<WinAddr>, @ptr verb: [u16], @ptr file: [u16], @ptr args: Option<[u16]>, @ptr dir: Option<[u16]>, show: i32) -> u64 = "ShellExecuteW"
+    fn env(@ptr name: [u16], @ptr mut out: [u16], len: u32) -> u32 = "GetEnvironmentVariableW"
+    fn is_admin() -> i32 = "IsUserAnAdmin"
+    fn system_flag(action: u32, n: u32, mut on: i32, notify: u32) -> i32 = "SystemParametersInfoW"
+    fn exit(code: u32) = "ExitProcess"
+}
+
+/// An environment variable that is set and not empty. (std.sys.Env is not allowed in worker tasks.)
+pub fn env_var(name: str) -> Option<str> needs { Win } {
+    let b: Vec<u16> = Vec.filled(32768, 0u16)
+    let n = Win.env(std.sys.utf8_to_utf16_nul(name), mut b, 32768)
+    if n == 0 || n >= 32768 { .None } else { .Some(from_wide(b)) }
+}
+
+/// Windows' "Show animations" setting is off.
+pub fn reduced_motion() -> bool needs { Win } {
+    let on: i32 = 1
+    Win.system_flag(0x1042, 0, mut on, 0) != 0 && on == 0 // SPI_GETCLIENTAREAANIMATION
+}
+
+pub const INVALID_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+pub const SHARE_ALL: u32 = 7
+pub const OPEN_EXISTING: u32 = 3
+pub const BACKUP_SEMANTICS: u32 = 0x0200_0000
+pub const ATTR_DIR: u32 = 0x10
+pub const ATTR_REPARSE: u32 = 0x400
+pub const NO_ATTRS: u32 = 0xFFFF_FFFF
+
+/// A Windows error code.
+@derive(Copy, Eq, Show) pub struct WinError { pub code: u32 }
+
+pub fn WinError.text(e: WinError) -> str {
+    match e.code {
+        2 | 3 => "The system cannot find the file or folder"
+        5 => "Access is denied"
+        32 => "The file is in use by another program"
+        112 => "There is not enough space on the disk"
+        145 => "The folder is not empty"
+        1223 => "Cancelled"
+        _ => "Windows error ${e.code}"
+    }
+}
+
+pub fn last_error() -> WinError needs { Win } { WinError { code: Win.last_error() } }
+
+/// Path as a zero-terminated UTF-16 string for Win32 calls. Absolute paths near or over MAX_PATH (260)
+/// get the long form (\\?\C:\… or \\?\UNC\server\share\…), which Windows otherwise refuses.
+pub fn wide(p: str) -> Vec<u16> {
+    let absolute = p.starts_with("\\\\") || (p.len() > 2 && p.byte(1) == ':' && (p.byte(2) == '\\' || p.byte(2) == '/'))
+    if p.len() < 248 || !absolute || p.starts_with("\\\\?\\") { return std.sys.utf8_to_utf16_nul(p) }
+    // The long form takes the path literally: no "/" to "\" conversion, so do it here.
+    let body = p.replace("/", "\\")
+    let long = if body.starts_with("\\\\") { "\\\\?\\UNC${body[1..body.len()]}" } else { "\\\\?\\$body" }
+    std.sys.utf8_to_utf16_nul(long)
+}
+
+/// The text before the first zero.
+pub fn from_wide(b: [u16]) -> str {
+    let n: u64 = 0
+    while n < b.len() && b[n] != 0 { n += 1 }
+    std.utf16.utf16_to_utf8_lossy(b[0..n])
+}
+
+/// FILETIME (100 ns since 1601) to Unix seconds.
+pub fn filetime(t: i64) -> i64 { if t <= 0 { 0 } else { t / 10_000_000 - 11_644_473_600 } }
+
+pub fn absolute(p: str) -> str needs { Win } {
+    let out: Vec<u16> = Vec.filled(32768, 0)
+    let n = Win.full_path(std.sys.utf8_to_utf16_nul(p), 32768, mut out, .None)
+    if n == 0 || n >= 32768 { p.clone() } else { from_wide(out) }
+}
+
+pub fn path_attrs(p: str) -> u32 needs { Win } { Win.attributes(wide(p)) }
+pub fn path_exists(p: str) -> bool needs { Win } { path_attrs(p) != NO_ATTRS }
+pub fn is_dir(p: str) -> bool needs { Win } {
+    let a = path_attrs(p)
+    a != NO_ATTRS && a & ATTR_DIR != 0
+}
+
+/// One directory entry as Windows reports it.
+pub struct Entry {
+    pub name: str
+    pub dir: bool
+    /// Symlink, junction or mount point: listed, never followed.
+    pub link: bool
+    pub size: u64
+    pub alloc: u64
+    pub mtime: i64
+    pub atime: i64
+    pub ctime: i64
+    pub attrs: u32
+}
+
+// FileIdExtdDirectoryInformation carries the reparse tag; FileDirectoryInformation
+// is the fallback for file systems that lack it (FAT, some network shares).
+const CLASS_EXTD: u32 = 60
+const CLASS_BASIC: u32 = 1
+const NO_MORE_FILES: u32 = 0x8000_0006
+const LIST_BUF: u64 = 65536
+
+pub fn enumerate(dir: str) -> Vec<Entry> needs { Win } fails { WinError } {
+    let h = Win.create_file(wide(dir), 0x0010_0001, SHARE_ALL, .None, OPEN_EXISTING, BACKUP_SEMANTICS, 0)
+    if h == INVALID_HANDLE { fail last_error() }
+    defer close_handle(h)
+    let out: Vec<Entry> = []
+    let buf = std.Vec.zeroed_u8(LIST_BUF)
+    let class = CLASS_EXTD
+    let restart: u8 = 1
+    while true {
+        let st = IoStatus {}
+        let r = Win.query_dir(h, 0, .None, .None, mut st, mut buf, LIST_BUF.to_u32(), class, 0, .None, restart)
+        if r.to_u32() == NO_MORE_FILES { return out }
+        if r < 0 {
+            if class == CLASS_EXTD && restart == 1 {
+                class = CLASS_BASIC
+                continue
+            }
+            fail WinError { code: Win.nt_to_dos(r) }
+        }
+        restart = 0
+        let n = std.num.min(st.information, LIST_BUF)
+        if n == 0 { return out }
+        parse_listing(buf.view_range(0, n), class == CLASS_EXTD, mut out)?
+    }
+    out
+}
+
+pub fn close_handle(h: u64) needs { Win } { let _ = Win.close(h) }
+
+/// Appends the entries of one NtQueryDirectoryFile reply. Error 13 = "the data is invalid".
+pub fn parse_listing(b: [u8], extd: bool, mut out: Vec<Entry>) fails { WinError } {
+    let name_at: u64 = if extd { 88 } else { 64 }
+    let off: u64 = 0
+    let units: Vec<u16> = Vec.with_capacity(260)
+    while true {
+        if off > b.len() || b.len() - off < name_at { fail WinError { code: 13 } }
+        let next = le32(b, off).to_u64()
+        let len = le32(b, off + 60).to_u64()
+        if name_at + len > b.len() - off { fail WinError { code: 13 } }
+        units.clear()
+        for k in 0..len / 2 { units.push(le16(b, off + name_at + k * 2)) }
+        let dots = (units.len() == 1 && units[0] == 46) || (units.len() == 2 && units[0] == 46 && units[1] == 46)
+        if !dots {
+            let attrs = le32(b, off + 56)
+            let dir = attrs & ATTR_DIR != 0
+            // Only name-surrogate reparse points (junctions, symlinks) redirect
+            // elsewhere; cloud placeholders (OneDrive) are real folders.
+            let link = attrs & ATTR_REPARSE != 0 && (!extd || le32(b, off + 68) & 0x2000_0000 != 0)
+            let size = le64(b, off + 40).to_i64()
+            let alloc = le64(b, off + 48).to_i64()
+            out.push(Entry {
+                name: std.utf16.utf16_to_utf8_lossy(units.view_of()), dir, link
+                size: if dir || size < 0 { 0 } else { size.to_u64() }
+                alloc: if dir || alloc < 0 { 0 } else { alloc.to_u64() }
+                ctime: filetime(le64(b, off + 8).to_i64())
+                atime: filetime(le64(b, off + 16).to_i64())
+                mtime: filetime(le64(b, off + 24).to_i64())
+                attrs
+            })
+        }
+        if next == 0 { return }
+        off += next
+    }
+}
+
+/// (total, free) bytes of the volume holding `path`.
+pub fn disk_space(path: str) -> Option<(u64, u64)> needs { Win } {
+    let avail: u64 = 0
+    let total: u64 = 0
+    let free: u64 = 0
+    let ok = Win.disk_free(wide(path), mut avail, mut total, mut free)
+    if ok != 0 && total > 0 { .Some((total, free)) } else { .None }
+}
+
+/// (label, file system) of a drive root: ("Windows", "NTFS") for C:\. The label is empty when it has none.
+pub fn volume_info(root: str) -> Option<(str, str)> needs { Win } {
+    let label: Vec<u16> = Vec.filled(261, 0)
+    let fs: Vec<u16> = Vec.filled(261, 0)
+    if Win.volume_info(wide(root), mut label, 261, .None, .None, .None, mut fs, 261) == 0 { return .None }
+    .Some((from_wide(label), from_wide(fs)))
+}
+
+/// GetDriveTypeW of a drive root: 2 removable, 3 fixed, 4 network, 5 optical, 6 RAM disk (0/1 unknown or no root).
+pub fn drive_type(root: str) -> u32 needs { Win } { Win.drive_type(wide(root)) }
+
+/// Handle to the device under the volume holding `path` (no access rights: enough for storage queries).
+fn volume_handle(path: str) -> Option<u64> needs { Win } {
+    let mount: Vec<u16> = Vec.filled(512, 0)
+    let volume: Vec<u16> = Vec.filled(64, 0)
+    if Win.volume_path(wide(path), mut mount, 512) == 0 || Win.volume_name(mount, mut volume, 64) == 0 { return .None }
+    // "\\?\Volume{guid}\" names the volume's root; without the trailing slash it names the device.
+    let name = from_wide(volume)
+    if name.len() == 0 { return .None }
+    let h = Win.create_file(wide(name[0..name.len() - 1]), 0, 3, .None, OPEN_EXISTING, 0, 0)
+    if h == INVALID_HANDLE { .None } else { .Some(h) }
+}
+
+/// IOCTL_STORAGE_QUERY_PROPERTY for `property`; None when Windows will not say or answers fewer than `need` bytes.
+fn storage_property(path: str, property: u8, need: u32) -> Option<Vec<u8>> needs { Win } {
+    let .Some(h) = volume_handle(path) else { return .None }
+    defer close_handle(h)
+    let query = std.Vec.zeroed_u8(12)
+    query[0] = property
+    let out = std.Vec.zeroed_u8(1024)
+    let got: u32 = 0
+    let ok = Win.io_control(h, 0x002D_1400, .Some(query), 12, mut out, 1024, mut got, .None)
+    if ok != 0 && got >= need { .Some(out) } else { .None }
+}
+
+/// Bus of the disk under `path` (STORAGE_BUS_TYPE: 7 USB, 4 1394, 0xC SD, 0xD MMC, 0x11 NVMe…).
+/// None for volumes without a disk behind them, such as cloud drives, or when Windows will not say.
+pub fn bus_type(path: str) -> Option<u32> needs { Win } {
+    match storage_property(path, 0, 40) {
+        .Some(d) => .Some(le32(d, 28))
+        .None => .None
+    }
+}
+
+/// Whether the drive holding `path` is a spinning disk (true) or an SSD (false).
+/// None when Windows cannot tell, e.g. network shares or volumes spanning several disks.
+pub fn seek_penalty(path: str) -> Option<bool> needs { Win } {
+    match storage_property(path, 7, 9) {
+        .Some(d) => .Some(d[8] != 0)
+        .None => .None
+    }
+}

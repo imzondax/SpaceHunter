@@ -1,0 +1,209 @@
+namespace spacehunter
+
+@derive(Eq, Show) struct TestFailed { what: str }
+
+fn put(path: str, byte: u8, n: u64) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write(path, Vec.filled(n, byte))? }
+
+/// A small folder tree under target/ (not %TEMP%: everything there counts as temporary files for cleanup).
+fn fixture(name: str) -> str needs { std.sys.Fs, Win } fails { std.sys.IoError } {
+    let d = absolute("target\\test-$name")
+    if path_exists(d) { std.sys.Fs.remove_tree(d)? }
+    std.sys.Fs.make_dir_all("$d\\a\\b")?
+    std.sys.Fs.make_dir_all("$d\\node_modules\\x")?
+    put("$d\\a\\one.mp4", 1, 10_000)?
+    put("$d\\a\\b\\two.mp4", 1, 10_000)? // duplicate of one.mp4
+    put("$d\\a\\b\\three.txt", 2, 500)?
+    put("$d\\node_modules\\x\\dep.js", 3, 700)?
+    d
+}
+
+fn scan_all(d: str) -> Tree needs { Win, std.tasks.Tasks, std.sys.Clock } fails { ScanError } {
+    scan(d, ScanOptions { include: [], exclude: [] }, Progress.new())?
+}
+
+fn find(t: Tree, name: str) -> u32 {
+    for i in 0..t.nodes.len() { if t.nodes[i].name == name { return i.to_u32() } }
+    NONE
+}
+
+fn names(t: Tree, v: Vec<u32>) -> Vec<str> { v.map { i => t.nodes[i.to_u64()].name.clone() } }
+fn no_cats() -> UserCats { UserCats { list: [] } }
+
+test "scan adds up sizes, counts and depth" {
+    provide { std.sys.Host, Win, std.tasks.PoolTasks } {
+        let d = fixture("agg")?
+        let t = scan_all(d)?
+        let r = t.nodes[0]
+        assert r.size == 21_200 && r.files == 4 && r.dirs == 4 && r.depth == 3 && r.alloc >= r.size
+        assert t.nodes[find(t, "a").to_u64()].size == 20_500
+        assert t.path(find(t, "three.txt")) == "$d\\a\\b\\three.txt"
+        assert t.ext(find(t, "one.mp4")) == "mp4"
+        let s = Stats.compute(t, no_cats(), 0, .Logical, 2, now())
+        assert s.top_files.len() == 2 && t.size(s.top_files[0], .Logical) == 10_000
+        assert s.categories[0].0 == .Video
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "breakdown and search stay inside the chosen folder" {
+    provide { std.sys.Host, Win, std.tasks.PoolTasks } {
+        let d = fixture("scope")?
+        let t = scan_all(d)?
+        let b = find(t, "b")
+        let s = Stats.compute(t, no_cats(), b, .Logical, 10, now())
+        assert s.top_files.len() == 2 // two.mp4 and three.txt; one.mp4 and dep.js are outside a/b
+        let sum: u64 = 0
+        for c in s.categories { sum += c.1.bytes }
+        assert sum == 10_500
+        let mp4 = t.nodes[find(t, "one.mp4").to_u64()].ext
+        assert names(t, search(t, no_cats(), Query { within: b, ext: .Some(mp4), files_only: true }, .Logical, now(), 10)) == ["two.mp4"]
+        assert search(t, no_cats(), Query { cat: .Some(.Video), files_only: true }, .Logical, now(), 10).len() == 2
+        assert search(t, no_cats(), Query { within: b, cat: .Some(.Code), files_only: true }, .Logical, now(), 10).len() == 0
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "a name search finds part of a name, in any case" {
+    provide { std.sys.Host, Win, std.tasks.PoolTasks } {
+        let d = fixture("find")?
+        let t = scan_all(d)?
+        assert names(t, search(t, no_cats(), Query { name: .Some(name_regex("^T")?), files_only: true }, .Logical, now(), 10)) == ["two.mp4", "three.txt"]
+        assert names(t, search(t, no_cats(), Query { name: .Some(name_regex("HRE")?) }, .Logical, now(), 10)) == ["three.txt"]
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "exclude and include globs filter the scan" {
+    provide { std.sys.Host, Win, std.tasks.PoolTasks } {
+        let d = fixture("glob")?
+        let t = scan(d, ScanOptions.new([], ["node_modules"])?, Progress.new())?
+        assert t.nodes[0].size == 20_500
+        let u = scan(d, ScanOptions.new(["*.txt"], [])?, Progress.new())?
+        assert u.nodes[0].size == 500 && u.nodes[0].files == 1
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "globs follow the same rules as before" {
+    let hit = ScanOptions.new([], ["*.MP4", "**/cache/**", "img[0-9].{png,jpg}", "C:\\logs\\*", "a+b(1)"])?
+    assert !hit.keep("C:\\x", "film.mp4", false) && hit.keep("C:\\x", "film.mp", false)
+    assert !hit.keep("C:\\x\\Cache\\y", "f", false) && hit.keep("C:\\x\\cached\\y", "f", false)
+    assert !hit.keep("C:\\x", "img7.jpg", false) && hit.keep("C:\\x", "imgx.jpg", false)
+    assert !hit.keep("c:\\logs\\deep", "f", false)
+    assert !hit.keep("C:\\x", "a+b(1)", false)
+    assert (try ScanOptions.new(["a[b"], [])).is_err() && (try ScanOptions.new(["{a,b"], [])).is_err()
+}
+
+test "snapshots and differences report what changed" {
+    provide { std.sys.Host, Win, std.tasks.PoolTasks } {
+        let d = fixture("diff")?
+        put("$d\\a\\grew.txt", 0, 0)?
+        let snap = "$d.shs"
+        save_tree(scan_all(d)?, snap)?
+        std.sys.Fs.remove("$d\\a\\b\\three.txt")?
+        put("$d\\a\\new.bin", 0, 3000)?
+        put("$d\\a\\grew.txt", 0, 100)?
+        let cur = scan_all(d)?
+        let diff = Diff.new(load_tree(snap)?, cur)
+        assert diff.delta(cur, 0, .Logical) == 2600
+        let status: Map<str, str> = Map.new()
+        for c in diff.changes(cur, .Logical, 100) { status.insert(c.path[d.len()..c.path.len()].clone(), c.status()) }
+        assert (status.get("\\a\\new.bin") ?? "") == "added"
+        assert (status.get("\\a\\b\\three.txt") ?? "") == "removed"
+        // Existed in the snapshot as 0 bytes, has data now: changed, not added.
+        assert (status.get("\\a\\grew.txt") ?? "") == "changed"
+        // Renaming only the letter case keeps the entry: not "removed" plus "added".
+        std.sys.Fs.rename("$d\\a\\one.mp4", "$d\\a\\ONE.mp4")?
+        let renamed = scan_all(d)?
+        let again = Diff.new(load_tree(snap)?, renamed)
+        assert find(renamed, "ONE.mp4") != NONE && again.matched[find(renamed, "ONE.mp4").to_u64()] != NONE
+        cur.remove(find(cur, "a"))
+        assert cur.nodes[0].size == 700 && cur.nodes[find(cur, "one.mp4").to_u64()].is_deleted()
+        std.sys.Fs.remove(snap)?
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "changes are sorted by size, and folder snapshots compare folders" {
+    provide { std.sys.Host, Win, std.tasks.PoolTasks } {
+        let d = fixture("order")?
+        let old = scan_all(d)?
+        let small = old.folders_only()
+        assert small.nodes.len() == 5 && small.nodes[0].size == old.nodes[0].size
+        let reread = Tree.decode(small.encode().view_of())? // passes the structure check
+        put("$d\\a\\one.mp4", 1, 2_000)? // -8,000
+        put("$d\\node_modules\\x\\dep.js", 3, 1_700)? // +1,000
+        let cur = scan_all(d)?
+        let ch = Diff.new(old, cur).changes(cur, .Logical, 100)
+        // one.mp4 and a, the root (-8,000 + 1,000), then dep.js's growth
+        assert ch[0].delta() == -8_000 && ch[1].delta() == -8_000 && ch[2].delta() == -7_000 && ch[3].delta() == 1_000
+        for c in Diff.new(reread, cur).changes(cur, .Logical, 100) {
+            let .Some(n) = c.node else { fail TestFailed { what: "a folder went missing" } }
+            assert cur.nodes[n.to_u64()].is_dir()
+        }
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "duplicates: same content only, hard links are one file, one copy is always spared" {
+    provide { std.sys.Host, Win, std.tasks.PoolTasks } {
+        let d = fixture("dup")?
+        // A third name for one.mp4's data: still only one pair of real copies.
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$d\\a\\one.mp4"), std.path.OsPath.from_str("$d\\a\\same.mp4"))?
+        put("$d\\a\\other.mp4", 9, 10_000)? // same size, other content
+        let t = scan_all(d)?
+        let g = find_duplicates(t, 1, Progress.new())
+        assert g.len() == 1 && g[0].size == 10_000 && g[0].files.len() == 2
+        let kept = g[0].files[0]
+        let three = find(t, "three.txt")
+        let all: Vec<u32> = [g[0].files[0], g[0].files[1], three]
+        assert spare_one(t, g, mut all, [kept]) == 1 && all == [g[0].files[1], three]
+        let some: Vec<u32> = [kept, three]
+        assert spare_one(t, g, mut some, [kept]) == 0 && some.len() == 2 // a copy stays anyway
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "cleanup finds only old regenerable files" {
+    provide { std.sys.Host, Win, std.tasks.PoolTasks } {
+        let d = fixture("clean")?
+        let cases: Vec<(str, str)> = [
+            ("AppData\\Local\\Temp\\sub", "old.tmp"), ("AppData\\Local\\Temp", "fresh.tmp")
+            ("AppData\\Local\\Google\\Chrome\\User Data\\Default\\Cache", "f_001"), ("AppData\\Local\\Google\\Chrome\\User Data\\Default", "Bookmarks")
+            ("AppData\\Local\\CrashDumps", "app.dmp"), (".cargo\\registry\\cache\\index", "serde.crate")
+        ]
+        for (dir, name) in cases {
+            std.sys.Fs.make_dir_all("$d\\$dir")?
+            put("$d\\$dir\\$name", 0, 100)?
+        }
+        let t = scan_all(d)?
+        let old = now() - 30 * 86_400
+        for i in 0..t.nodes.len() { if t.nodes[i].name != "fresh.tmp" { t.nodes[i].mtime = old } }
+        let g = cleanup(t, now(), 7)
+        assert names(t, g[0]) == ["old.tmp"] && names(t, g[1]) == ["f_001"] && names(t, g[2]) == ["app.dmp"] && names(t, g[3]) == ["serde.crate"]
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+fn run(argv: Vec<str>) -> bool needs { std.sys.Process } {
+    let c = std.sys.command(argv[0])
+    for i in 1..argv.len() { std.sys.arg(mut c, argv[i]) }
+    let _ = std.sys.Process.run(c) catch { _ => return false }
+    true
+}
+
+test "junctions are neither followed nor counted, and hidden files can be left out" {
+    provide { std.sys.Host, Win, std.tasks.PoolTasks } {
+        let d = fixture("hidden")?
+        assert run(["cmd", "/C", "mklink", "/J", "$d\\link", "$d\\a"])
+        let t = scan_all(d)?
+        let n = t.nodes[find(t, "link").to_u64()]
+        assert n.is_link() && !n.is_dir() && n.files == 0 && t.nodes[0].size == 21_200
+        assert run(["attrib", "+h", "$d\\a\\b"])
+        let u = scan(d, ScanOptions { include: [], exclude: [], hidden: false }, Progress.new())?
+        assert u.nodes[0].size == 10_700 && find(u, "b") == NONE // a/b and the two files in it are left out
+        assert run(["cmd", "/C", "rmdir", "$d\\link"])
+        assert path_exists("$d\\a\\one.mp4")
+        std.sys.Fs.remove_tree(d)?
+    }
+}

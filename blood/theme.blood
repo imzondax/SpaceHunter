@@ -1,0 +1,413 @@
+/// Shared look of SpaceHunter (KG Tech): palette, fonts, spacing and the small controls every view is built from.
+/// Style values live here and nowhere else. See DESIGN.md.
+namespace spacehunter
+
+// Quiet dark: near-black window, charcoal tiles, a white primary action. Colour belongs to the data.
+pub const ACCENT: u32 = 0xF5F5F4
+pub const BASE: u32 = 0x0E0E0F
+pub const PANEL: u32 = 0x0E0E0F
+pub const CARD: u32 = 0x1B1B1D
+pub const RAISED: u32 = 0x2A2A2D
+pub const HOVER: u32 = 0x38383C
+pub const LINE: u32 = 0x2E2E32
+/// Neutral edge of a hovered card.
+pub const HOVER_EDGE: u32 = 0x5C5C63
+pub const WARN: u32 = 0xFFCB6B
+pub const DANGER: u32 = 0xFF9A9A
+pub const TEXT: u32 = 0xF5F5F4
+pub const WEAK: u32 = 0xA9A9AE
+pub const WHITE: u32 = 0xFFFFFF
+pub const BLACK: u32 = 0
+/// Drive and folder colours, fixed per drive letter and per folder name, so each is recognisable at a glance.
+pub const PLANETS: [u32; 6] = [0x39D6B5, 0xFF7AC6, 0xF2D64B, 0x9B7BFF, 0x5AA9FF, 0xFF9F43]
+/// Dark ink for labels drawn on a bright colour.
+pub const INK: u32 = 0x111112
+/// Dark text on the white primary action.
+pub const ON_ACCENT: u32 = 0x111112
+/// Fully rounded ends for pills: buttons, badges, chips.
+pub const PILL: f32 = 99.0
+/// Corner radius of every card.
+pub const CARD_R: f32 = 24.0
+/// Height of every control in the top bar and the tab row.
+pub const CTRL_H: f32 = 40.0
+/// Space between the window's edge and the tiles, and between two tiles.
+pub const EDGE: f32 = 20.0
+pub const TILE_GAP: f32 = 16.0
+
+pub fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+pub fn faded(c: u32, a: f32) -> ui.Color { ui.Color.from_rgb(c, a) }
+pub fn mix(a: u32, b: u32, t: f32) -> ui.Color { ui.Color.mix_srgb(rgb(a), rgb(b), t) }
+
+pub fn min32(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+pub fn max32(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+pub fn clamp32(x: f32, lo: f32, hi: f32) -> f32 { max32(lo, min32(x, hi)) }
+
+pub fn planet_color(letter: str) -> u32 { PLANETS[(if letter == "" { 65u8 } else { letter.byte(0) }).to_u64() % 6] }
+/// Stable colour for a folder, from its name: the same folder keeps its colour as you move around.
+pub fn folder_color(name: str) -> u32 {
+    let h: u32 = 0x811C_9DC5
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        h = (h ^ (if b >= 'A' && b <= 'Z' { b + 32 } else { b }).to_u32()).wrapping_mul(0x0100_0193)
+    }
+    PLANETS[h.to_u64() % 6]
+}
+/// Age bucket colour: mint for recent, amber in the middle, coral for the oldest; grey for "unknown" (k == n).
+pub fn age_color(k: u64, n: u64) -> ui.Color {
+    if k >= n { return rgb(0x6E6E6E) }
+    let t = k.to_f32() / std.num.max<u64>(n - 1, 1).to_f32()
+    if t < 0.5 { mix(PLANETS[0], WARN, t * 2.0) } else { mix(WARN, DANGER, (t - 0.5) * 2.0) }
+}
+
+/// Columns of at least `min_w` that fit in `avail` with `gap` between them, and the column width that fills the row.
+pub fn grid(avail: f32, min_w: f32, gap: f32) -> (u64, f32) {
+    let cols = std.num.max<u64>(((avail + gap) / (min_w + gap)).to_u64(), 1)
+    (cols, max32((avail - gap * (cols - 1).to_f32()) / cols.to_f32(), 1.0))
+}
+
+/// Readable text on a bright fill: dark ink, or white on the few dark category colours.
+pub fn ink_on(c: u32) -> u32 { if light(c) > 0.18 { INK } else { WHITE } }
+/// How light a colour is to the eye, 0 to 1 (WCAG relative luminance).
+fn part(x: u32) -> f32 {
+    let c = (x & 0xFF).to_f32() / 255.0
+    if c <= 0.03928 { c / 12.92 } else { std.f32.pow((c + 0.055) / 1.055, 2.4) }
+}
+fn light(c: u32) -> f32 { 0.2126 * part(c >> 16) + 0.7152 * part(c >> 8) + 0.0722 * part(c) }
+
+// ---------- text ----------
+
+pub fn font(size: f32) -> ui.Font { ui.Font.sized(size, ui.FACE_REGULAR) }
+pub fn strong(size: f32) -> ui.Font { ui.Font.sized(size, ui.FACE_SEMIBOLD) }
+
+pub fn text_in(mut v: ui.View<Msg>, key: str, s: str, f: ui.Font, c: ui.Color) { v.text(key, s, v.style(ui.Style { font: f, color: .Some(c) })) }
+pub fn label(mut v: ui.View<Msg>, key: str, s: str, size: f32, c: u32) { text_in(mut v, key, s, font(size), rgb(c)) }
+pub fn title(mut v: ui.View<Msg>, key: str, s: str, size: f32) {
+    text_in(mut v, key, s, strong(size), rgb(TEXT))
+    v.describe_heading()
+}
+
+/// How a name or path is shortened to fit.
+@derive(Copy, Eq) pub enum Cut { End, Left, Middle }
+
+/// `s` shortened until it fits `max_w` at `f`.
+pub fn fit(mut v: ui.View<Msg>, s: str, f: ui.Font, max_w: f32, how: Cut) -> str {
+    if v.measure_text(s, f) <= max_w { return s.clone() }
+    // Binary search the longest length that fits.
+    let lo: u64 = 1
+    let hi = chars(s)
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        if v.measure_text(cut(s, mid, how), f) <= max_w { lo = mid } else { hi = mid - 1 }
+    }
+    cut(s, lo, how)
+}
+fn cut(s: str, n: u64, how: Cut) -> str { match how { .End => elide(s, n), .Left => elide_left(s, n), .Middle => elide_middle(s, n) } }
+
+/// Fixed-width cell for rows, so columns line up: right-aligned for numbers, cut to fit.
+pub fn cell(mut v: ui.View<Msg>, key: str, w: f32, numeric: bool, s: str, f: ui.Font, c: ui.Color, how: Cut = .End) {
+    let shown = fit(mut v, s, f, w, how)
+    v.text_box(key, shown, .Fixed(w), .Hug, v.style(ui.Style { font: f, color: .Some(c), text_align: .Some(if numeric { .Right } else { .Left }) }))
+}
+
+// ---------- painting inside an open group, before its children ----------
+
+pub fn paint_box(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, c: ui.Color, r: f32) {
+    if w > 0.0 && h > 0.0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y, w, h }, fill: c, radius: min32(r, min32(w, h) / 2.0) }) }
+}
+pub fn paint_disc(mut v: ui.View<Msg>, x: f32, y: f32, r: f32, c: ui.Color) { paint_box(mut v, x - r, y - r, r * 2.0, r * 2.0, c, r) }
+/// An outline just inside the rectangle.
+pub fn paint_edge(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, c: ui.Color, width: f32, r: f32) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y, w, h }, fill: ui.Color.clear(), radius: min32(r, min32(w, h) / 2.0), border_w: width, border_color: c })
+}
+/// Text from its top left corner; `align` -1 left, 0 centred on x, 1 ends at x.
+pub fn paint_str(mut v: ui.View<Msg>, x: f32, y: f32, s: str, f: ui.Font, c: ui.Color, align: i32 = -1) -> f32 {
+    let w = v.measure_text(s, f) + 1.0
+    let at = ui.Rect { x: if align < 0 { x } else if align == 0 { x - w / 2.0 } else { x - w }, y, w, h: f.size_pt * 1.4 }
+    let _ = v.paint_text(s, ui.PaintText { at, color: c, font: f })
+    w
+}
+
+// ---------- glyphs ----------
+
+@derive(Copy, Eq) pub enum Glyph { House, Up, Folder, Gear, Down, Right, Cross, Lock, Check, Bolt, Tray, Lens, Audio, Code, Doc, Exe, File, Photo, Video, Zip }
+
+fn pt(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt { x, y } }
+fn pen(w: f32, c: ui.Color) -> ui.canvas.StrokeStyle { ui.canvas.StrokeStyle { width: w, ink: c, caps: ui.CAP_ROUND } }
+
+/// A run of lines through `p` (x, y pairs), from (ox, oy) at scale k.
+pub fn poly(mut c: ui.canvas.Ctx, ox: f32, oy: f32, k: f32, p: [f32], st: ui.canvas.StrokeStyle) {
+    let i: u64 = 0
+    while i + 3 < p.len() {
+        c.line(pt(ox + p[i] * k, oy + p[i + 1] * k), pt(ox + p[i + 2] * k, oy + p[i + 3] * k), st)
+        i += 2
+    }
+}
+
+/// A filled disc, stretched sideways when rx > ry (a fat line with round ends).
+pub fn blob(mut c: ui.canvas.Ctx, x: f32, y: f32, rx: f32, ry: f32, ink: ui.Color) {
+    let d = max32(rx - ry, 0.05)
+    c.line(pt(x - d, y), pt(x + d, y), pen(ry * 2.0, ink))
+}
+
+/// Draws a glyph in a `size` square. File types are the strokes of assets/icons/*.svg (24 × 24, 1.75 wide).
+pub fn glyph(mut v: ui.View<Msg>, key: str, g: Glyph, size: f32, ink: ui.Color) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _ =>
+        let m = size / 2.0
+        let k = size / 24.0
+        let s = pen(max32(1.75 * k, 1.1), ink)
+        let pi: f32 = 3.1415927
+        match g {
+            .House => {
+                let st = pen(1.6, ink)
+                poly(mut c, m, m, 1.0, [-7.0, -0.5, 0.0, -7.0, 7.0, -0.5], st)
+                poly(mut c, m, m, 1.0, [-5.0, -2.0, -5.0, 6.5, 5.0, 6.5, 5.0, -2.0], st)
+                poly(mut c, m, m, 1.0, [-1.5, 6.5, -1.5, 2.0, 1.5, 2.0, 1.5, 6.5], st)
+            }
+            .Up => {
+                poly(mut c, m, m, 1.0, [0.0, 6.0, 0.0, -6.0], pen(1.8, ink))
+                poly(mut c, m, m, 1.0, [-5.0, -1.0, 0.0, -6.0, 5.0, -1.0], pen(1.8, ink))
+            }
+            .Folder => poly(mut c, 0.0, 0.0, size / 16.0, [1.5, 4.0, 5.2, 4.0, 7.7, 6.5, 14.5, 6.5, 14.5, 13.0, 1.5, 13.0, 1.5, 4.0], pen(1.5, ink))
+            .Gear => {
+                for i in 0..8u64 {
+                    let a = i.to_f32() * pi / 4.0
+                    c.line(pt(m + std.f32.cos(a) * 5.5, m + std.f32.sin(a) * 5.5), pt(m + std.f32.cos(a) * 8.0, m + std.f32.sin(a) * 8.0), pen(2.4, ink))
+                }
+                c.arc(pt(m, m), 5.5, 0.0, pi * 2.0, pen(1.6, ink))
+                c.arc(pt(m, m), 2.2, 0.0, pi * 2.0, pen(1.6, ink))
+            }
+            .Down => poly(mut c, m, m, 1.0, [-4.0, -1.5, 0.0, 2.0, 4.0, -1.5], pen(1.5, ink))
+            .Right => poly(mut c, m, m, 1.0, [-1.5, -4.0, 2.0, 0.0, -1.5, 4.0], pen(1.5, ink))
+            .Cross => {
+                poly(mut c, m, m, 1.0, [-4.5, -4.5, 4.5, 4.5], pen(1.5, ink))
+                poly(mut c, m, m, 1.0, [-4.5, 4.5, 4.5, -4.5], pen(1.5, ink))
+            }
+            .Lock => {
+                c.arc(pt(m, m - 1.0), 3.3, pi, pi * 2.0, pen(1.4, ink))
+                c.line(pt(m - 2.5, m + 2.5), pt(m + 2.5, m + 2.5), pen(6.0, ink))
+            }
+            .Check => poly(mut c, m, m, size / 16.0, [-4.0, 0.3, -1.0, 3.3, 4.3, -3.0], pen(2.0, ink))
+            .Bolt => {
+                c.tri_solid(pt(m + 2.5, m - 11.0), pt(m - 6.5, m + 1.5), pt(m + 1.5, m + 1.0), ink, 0)
+                c.tri_solid(pt(m - 2.5, m + 11.0), pt(m + 6.5, m - 1.5), pt(m - 1.5, m - 1.0), ink, 0)
+            }
+            .Tray => {
+                poly(mut c, m, m, 1.0, [0.0, -14.0, 0.0, 4.0], pen(2.0, ink))
+                poly(mut c, m, m, 1.0, [-7.0, -3.0, 0.0, 4.0, 7.0, -3.0], pen(2.0, ink))
+                poly(mut c, m, m, 1.0, [-14.0, 2.0, -14.0, 12.0, 14.0, 12.0, 14.0, 2.0], pen(2.0, ink))
+            }
+            .Lens => {
+                c.arc(pt(m - 2.0, m - 2.0), 7.0, 0.0, pi * 2.0, pen(1.6, ink))
+                poly(mut c, m, m, 1.0, [3.0, 3.0, 8.0, 8.0], pen(2.0, ink))
+            }
+            .Audio => {
+                poly(mut c, 0.0, 0.0, k, [9.0, 17.5, 9.0, 6.0, 19.0, 4.0, 19.0, 15.5], s)
+                c.arc(pt(6.5 * k, 17.5 * k), 2.5 * k, 0.0, pi * 2.0, s)
+                c.arc(pt(16.5 * k, 15.5 * k), 2.5 * k, 0.0, pi * 2.0, s)
+            }
+            .Code => {
+                poly(mut c, 0.0, 0.0, k, [8.0, 8.0, 4.0, 12.0, 8.0, 16.0], s)
+                poly(mut c, 0.0, 0.0, k, [16.0, 8.0, 20.0, 12.0, 16.0, 16.0], s)
+                poly(mut c, 0.0, 0.0, k, [13.5, 6.0, 10.5, 18.0], s)
+            }
+            .File | .Doc | .Zip => {
+                poly(mut c, 0.0, 0.0, k, [14.0, 3.0, 7.0, 3.0, 6.0, 4.0, 6.0, 20.0, 7.0, 21.0, 17.0, 21.0, 18.0, 20.0, 18.0, 7.0, 14.0, 3.0, 14.0, 7.0, 18.0, 7.0], s)
+                if g is .Doc {
+                    poly(mut c, 0.0, 0.0, k, [9.0, 12.0, 15.0, 12.0], s)
+                    poly(mut c, 0.0, 0.0, k, [9.0, 15.0, 15.0, 15.0], s)
+                    poly(mut c, 0.0, 0.0, k, [9.0, 18.0, 12.5, 18.0], s)
+                }
+                if g is .Zip {
+                    poly(mut c, 0.0, 0.0, k, [11.0, 3.0, 11.0, 4.5], s)
+                    poly(mut c, 0.0, 0.0, k, [13.0, 5.0, 13.0, 6.5], s)
+                    poly(mut c, 0.0, 0.0, k, [11.0, 7.0, 11.0, 8.5], s)
+                    poly(mut c, 0.0, 0.0, k, [10.25, 12.5, 13.75, 12.5, 13.75, 17.0, 10.25, 17.0, 10.25, 12.5], s)
+                }
+            }
+            .Exe | .Photo | .Video => {
+                let t: f32 = if g is .Video { 5.0 } else { 4.0 }
+                poly(mut c, 0.0, 0.0, k, [5.0, t, 19.0, t, 21.0, t + 2.0, 21.0, 22.0 - t, 19.0, 24.0 - t, 5.0, 24.0 - t, 3.0, 22.0 - t, 3.0, t + 2.0, 5.0, t], s)
+                if g is .Exe {
+                    poly(mut c, 0.0, 0.0, k, [3.0, 8.5, 21.0, 8.5], s)
+                    poly(mut c, 0.0, 0.0, k, [8.0, 12.5, 10.5, 14.5, 8.0, 16.5], s)
+                    poly(mut c, 0.0, 0.0, k, [13.0, 16.5, 16.0, 16.5], s)
+                } else if g is .Photo {
+                    c.arc(pt(8.5 * k, 9.5 * k), 1.5 * k, 0.0, pi * 2.0, s)
+                    poly(mut c, 0.0, 0.0, k, [3.5, 17.5, 8.5, 12.5, 12.5, 16.5, 15.5, 13.5, 20.5, 18.5], s)
+                } else { poly(mut c, 0.0, 0.0, k, [10.0, 9.2, 10.0, 14.8, 14.6, 12.0, 10.0, 9.2], s) }
+            }
+        }
+    }
+    v.decorative()
+}
+
+// ---------- controls ----------
+
+/// What a control does, shown under it while the pointer is on it. Call inside the control's stack, last;
+/// `w` and `h` are the control's size, `right` lines the tip up with its right edge.
+pub fn tip(mut v: ui.View<Msg>, s: str, w: f32, h: f32, right: bool = false) {
+    if s == "" || !v.hover_within(v.scope_id()) { return }
+    let lines: Vec<str> = [l.clone() for l in s.split("\n")]
+    let tw: f32 = 0.0
+    for l in lines { tw = max32(tw, v.measure_text(l, font(12.5))) }
+    tw = min32(tw + 2.0, 380.0)
+    v.col("tip", ui.Box { w: .Fixed(tw + 20.0), h: .Hug, pad: ui.Insets { left: 0.0, top: h + 6.0, right: 0.0, bottom: 0.0 }, style: v.style(ui.Style { overlay: true, blocks_input: false, fade_enter: true }) }) { mut v =>
+        v.col("box", ui.Box { pad: ui.Insets.xy(10.0, 7.0), gap: 2.0, style: v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(rgb(PANEL)), border_w: 1.0, border: .Some(rgb(LINE)), radius: 8.0, shadow_blur: 16.0, shadow_dy: 4.0, shadow_alpha: 0.4 }) }) { mut v =>
+            for i in 0..lines.len() { v.text_box("l$i", lines[i], .Fill, .Hug, v.style(ui.Style { font: font(12.5), color: .Some(rgb(if i == 0 { TEXT } else { WEAK })) })) }
+        }
+    }
+    v.decorative()
+    if right { v.margin_x(w - tw - 20.0, 0.0) }
+}
+
+@derive(Copy, Eq) pub enum Kind { Accent, Second, Risky, Danger }
+
+/// Width of a button holding `s`.
+pub fn btn_w(mut v: ui.View<Msg>, s: str, kind: Kind) -> f32 {
+    if kind is .Second | .Risky { max32(v.measure_text(s, font(14.0)) + 32.0, 84.0) } else { max32(v.measure_text(s, strong(15.0)) + 36.0, 84.0) }
+}
+
+/// A pill button. Accent: the view's one primary action. Second: everything else. Danger: destroys data, never the default.
+pub fn btn(mut v: ui.View<Msg>, key: str, s: str, kind: Kind, hint: str, move msg: Msg, on: bool = true, h: f32 = 36.0, right: bool = false) {
+    let w = btn_w(mut v, s, kind)
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        let (fill, hot, down, ink) = match kind {
+            .Accent => (if on { rgb(ACCENT) } else { faded(ACCENT, 0.35) }, mix(ACCENT, BLACK, 0.12), mix(ACCENT, BLACK, 0.22), rgb(ON_ACCENT))
+            .Second => (if on { rgb(RAISED) } else { faded(RAISED, 0.5) }, rgb(HOVER), mix(RAISED, BASE, 0.4), rgb(if on { TEXT } else { WEAK }))
+            .Risky => (rgb(RAISED), rgb(HOVER), mix(RAISED, BASE, 0.4), rgb(DANGER))
+            .Danger => (rgb(DANGER), mix(DANGER, WHITE, 0.14), mix(DANGER, BLACK, 0.12), rgb(INK))
+        }
+        let st = v.style(ui.Style {
+            radius: h / 2.0, bg: .Some(fill), hover_bg: .Some(if on { hot } else { fill }), pressed_bg: .Some(if on { down } else { fill })
+            color: .Some(ink), font: if kind is .Second | .Risky { font(14.0) } else { strong(15.0) }, text_align: .Some(.Center), pad: ui.Insets.xy(0.0, max32(h - 24.0, 0.0) / 2.0), focus_for: v.scope_id().child("b")
+        })
+        if on {
+            v.button_box("b", s, .Fill, .Fill, st, move msg)
+            v.cursor(.Pointer)
+        } else {
+            v.text_box("b", s, .Fill, .Fill, st)
+            v.describe(ui.DISABLED, "")
+        }
+        tip(mut v, hint, w, h, right)
+    }
+}
+
+/// A round button holding one glyph.
+pub fn icon_btn(mut v: ui.View<Msg>, key: str, g: Glyph, name: str, hint: str, fill: Option<u32>, move msg: Msg, size: f32 = 32.0, right: bool = false) {
+    v.stack(key, ui.Box { w: .Fixed(size), h: .Fixed(size), align: .Center, justify: .Center }) { mut v =>
+        let hot = v.hover_within(v.scope_id())
+        v.button_box("b", "", .Fixed(size), .Fixed(size), v.style(ui.Style { radius: size / 2.0, bg: .Some(match fill { .Some(c) => rgb(c), .None => ui.Color.clear() }), hover_bg: .Some(rgb(HOVER)), focus_for: v.scope_id().child("b") }), move msg)
+        v.describe_label(name)
+        v.cursor(.Pointer)
+        let gs = min32(size, 20.0)
+        v.row("g", ui.Box { w: .Fixed(size), h: .Fixed(size), align: .Center, justify: .Center }) { mut v => glyph(mut v, "i", g, gs, rgb(if hot { TEXT } else { WEAK })) }
+        tip(mut v, hint, size, size, right)
+    }
+}
+
+/// A filter or legend chip: a pill with an optional colour dot, filled and ringed when on.
+pub fn chip(mut v: ui.View<Msg>, key: str, s: str, dot: Option<ui.Color>, on: bool, hint: str, move msg: Option<Msg>) {
+    let lead: f32 = if dot is .Some(_) { 20.0 } else { 10.0 }
+    let w = v.measure_text(s, font(12.5)) + lead + 11.0
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(24.0) }) { mut v =>
+        if dot is .Some(c) { paint_disc(mut v, 11.0, 12.0, 4.0, c) }
+        let st = v.style(ui.Style {
+            radius: 12.0, bg: .Some(if on { rgb(RAISED) } else { ui.Color.clear() }), hover_bg: .Some(faded(RAISED, if on { 1.0 } else { 0.7 }))
+            border_w: 1.0, border: .Some(if on { rgb(ACCENT) } else { ui.Color.clear() }), color: .Some(rgb(if on { TEXT } else { WEAK })), font: font(12.5)
+            pad: ui.Insets { left: lead, top: 0.0, right: 4.0, bottom: 0.0 }, focus_for: v.scope_id().child("b")
+        })
+        match move msg {
+            .Some(m) => {
+                v.button_box("b", s, .Fill, .Fill, st, move m)
+                v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                v.cursor(.Pointer)
+            }
+            .None => v.text_box("b", s, .Fill, .Fill, st)
+        }
+        tip(mut v, hint, w, 24.0)
+    }
+}
+
+/// Recessed track of two choices; the active one is a raised pill that slides to the choice.
+pub fn segmented(mut v: ui.View<Msg>, key: str, names: [str; 2], hints: [str; 2], second: bool, pick: |bool| -> Msg) {
+    let w0 = v.measure_text(names[0], font(14.0)) + 24.0
+    let w1 = v.measure_text(names[1], font(14.0)) + 24.0
+    v.row(key, ui.Box { w: .Fixed(w0 + w1 + 8.0), h: .Fixed(CTRL_H), gap: 2.0, pad: ui.Insets.all(3.0), style: v.style(ui.Style { radius: CTRL_H / 2.0, bg: .Some(rgb(CARD)) }) }) { mut v =>
+        let x = v.spring("x", if second { 5.0 + w0 } else { 3.0 }, motion.REFLOW)
+        let w = v.spring("w", if second { w1 } else { w0 }, motion.REFLOW)
+        paint_box(mut v, x, 3.0, w, CTRL_H - 6.0, rgb(HOVER), PILL)
+        for i in 0..2u64 {
+            let on = (i == 1) == second
+            let bw = if i == 0 { w0 } else { w1 }
+            v.stack_ix(i, ui.Box { w: .Fixed(bw), h: .Fill }) { mut v =>
+                v.button_box("b", names[i], .Fill, .Fill, v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), radius: 13.0, color: .Some(rgb(if on { TEXT } else { WEAK })), hover_color: .Some(rgb(TEXT)), font: font(14.0), text_align: .Some(.Center), focus_for: v.scope_id().child("b") }), pick(i == 1))
+                v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+                v.cursor(.Pointer)
+                tip(mut v, hints[i], bw, CTRL_H, true)
+            }
+        }
+    }
+}
+
+/// Button with a chevron, for dropdowns; an accent dot marks a non-default setting.
+pub fn drop_btn(mut v: ui.View<Msg>, key: str, s: str, open: bool, marked: bool, hint: str, move msg: Msg) {
+    let w = v.measure_text(s, font(14.0)) + 41.0
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(CTRL_H) }) { mut v =>
+        v.button_box("b", s, .Fill, .Fill, v.style(ui.Style { radius: CTRL_H / 2.0, bg: .Some(rgb(if open { HOVER } else { RAISED })), hover_bg: .Some(rgb(HOVER)), border_w: 1.0, border: .Some(if marked { faded(ACCENT, 0.5) } else { ui.Color.clear() }), color: .Some(rgb(TEXT)), font: font(14.0), pad: ui.Insets { left: 14.0, top: 8.0, right: 0.0, bottom: 8.0 }, focus_for: v.scope_id().child("b") }), move msg)
+        v.describe(if open { ui.EXPANDED } else { 0 }, "")
+        v.cursor(.Pointer)
+        v.row("c", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: w - 24.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => glyph(mut v, "i", .Down, 16.0, rgb(WEAK)) }
+        tip(mut v, hint, w, CTRL_H, true)
+    }
+}
+
+/// A settings row: title over a one-line description, a switch on the right. The whole row toggles.
+pub fn switch_row(mut v: ui.View<Msg>, key: str, on: bool, name: str, desc: str, w: f32, move msg: Msg) {
+    v.row(key, ui.Box { w: .Fixed(w), h: .Hug, align: .Center, gap: 12.0, pad: ui.Insets.xy(8.0, 6.0), style: v.style(ui.Style { radius: 10.0, hover_bg: .Some(faded(HOVER, 0.5)), bg: .Some(ui.Color.clear()) }) }) { mut v =>
+        v.on_click(move msg)
+        v.describe_switch(on)
+        v.describe_label(name)
+        v.cursor(.Pointer)
+        v.col("t", ui.Box { gap: 2.0 }) { mut v =>
+            label(mut v, "n", name, 14.0, TEXT)
+            v.text_box("d", desc, .Fill, .Hug, v.style(ui.Style { font: font(12.0), color: .Some(rgb(WEAK)) }))
+        }
+        v.stack("s", ui.Box { w: .Fixed(36.0), h: .Fixed(20.0), style: v.style(ui.Style { radius: 10.0, bg: .Some(rgb(if on { ACCENT } else { RAISED })) }) }) { mut v =>
+            let k = v.spring("k", if on { 1.0 } else { 0.0 }, motion.REFLOW)
+            paint_disc(mut v, 10.0 + 16.0 * k, 10.0, 7.0, mix(WEAK, ON_ACCENT, clamp32(k, 0.0, 1.0)))
+        }
+    }
+}
+
+/// Square tick box.
+pub fn tick(mut v: ui.View<Msg>, key: str, name: str, on: bool, enabled: bool, move msg: Msg) {
+    v.stack(key, ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), style: v.style(ui.Style { radius: 5.0, bg: .Some(if on { rgb(ACCENT) } else { rgb(BASE) }), border_w: 1.0, border: .Some(if on { rgb(ACCENT) } else { rgb(HOVER_EDGE) }), opacity: if enabled { 1.0 } else { 0.4 } }) }) { mut v =>
+        if enabled {
+            v.on_click(move msg)
+            v.cursor(.Pointer)
+        }
+        v.describe(if on { ui.SELECTABLE | ui.CHECKED } else { ui.SELECTABLE }, "")
+        v.describe_label(name)
+        if on { glyph(mut v, "i", .Check, 18.0, rgb(ON_ACCENT)) }
+    }
+}
+
+/// A card: a raised panel around its content.
+pub fn card(mut v: ui.View<Msg>, key: str, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { h: .Hug, pad: ui.Insets.all(16.0), gap: 4.0, style: v.style(ui.Style { radius: CARD_R, bg: .Some(rgb(CARD)) }) }) { mut v => body(mut v) }
+}
+
+/// A text field in the app's look.
+pub fn input(mut v: ui.View<Msg>, key: str, name: str, value: str, hint: str, w: ui.Sizing, send: |move str| -> Msg, h: f32 = 28.0) {
+    // An empty field shows its label as the hint; the accessible name is set apart.
+    v.field(key, hint, value, ui.FieldSpec { w, h: .Fixed(h), font: .Some(font(14.0)), style: v.style(ui.Style { bg: .Some(rgb(BASE)), radius: h / 2.0, border_w: 1.0, border: .Some(rgb(LINE)), color: .Some(if value == "" { faded(WEAK, 0.7) } else { rgb(TEXT) }), pad: ui.Insets.xy(12.0, (h - 20.0) / 2.0) }) }, send)
+    v.describe_label(name)
+}
+
+/// Centred prompt for a view with nothing to show yet.
+pub fn empty_state(mut v: ui.View<Msg>, name: str, body: str) {
+    v.col("empty", ui.Box { h: .Fill, align: .Center, gap: 4.0, pad: ui.Insets { left: 0.0, top: 90.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        title(mut v, "t", name, 20.0)
+        label(mut v, "b", body, 14.0, WEAK)
+    }
+}

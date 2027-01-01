@@ -1,0 +1,121 @@
+namespace spacehunter
+
+fn put16(mut b: Vec<u8>, at: u64, v: u64) {
+    b[at] = (v & 255).to_u8()
+    b[at + 1] = ((v >> 8) & 255).to_u8()
+}
+fn put32(mut b: Vec<u8>, at: u64, v: u64) {
+    put16(mut b, at, v & 0xFFFF)
+    put16(mut b, at + 2, v >> 16)
+}
+
+test "fixup restores sector tails and rejects torn records" {
+    let r = std.Vec.zeroed_u8(1024)
+    put32(mut r, 0, 0x454C_4946) // "FILE"
+    put16(mut r, 4, 48)
+    put16(mut r, 6, 3)
+    put16(mut r, 48, 0x1234)
+    put16(mut r, 50, 0xbbaa)
+    put16(mut r, 52, 0xddcc)
+    put16(mut r, 510, 0x1234)
+    put16(mut r, 1022, 0x1234)
+    let torn = r.clone()
+    torn[1022] = 0
+    assert (try fixup(mut torn)).is_err()
+    fixup(mut r)?
+    assert le16(r, 510) == 0xbbaa && le16(r, 1022) == 0xddcc
+}
+
+/// A base file record (fixup already undone) holding the given resident attributes.
+fn record(attrs: Vec<(u32, Vec<u8>)>) -> Vec<u8> {
+    let r = std.Vec.zeroed_u8(1024)
+    put32(mut r, 0, 0x454C_4946)
+    put16(mut r, 16, 7) // sequence number
+    put16(mut r, 20, 56) // first attribute
+    put16(mut r, 22, 1) // in use, not a folder
+    let at: u64 = 56
+    for (kind, value) in attrs {
+        let len = (24 + value.len() + 7) / 8 * 8
+        put32(mut r, at, kind.to_u64())
+        put32(mut r, at + 4, len)
+        put32(mut r, at + 16, value.len())
+        put16(mut r, at + 20, 24)
+        for k in 0..value.len() { r[at + 24 + k] = value[k] }
+        at += len
+    }
+    put32(mut r, at, 0xFFFF_FFFF)
+    put32(mut r, 24, at + 8)
+    r
+}
+
+test "a record gives name, size and parent, and tells links from placeholders" {
+    let info = std.Vec.zeroed_u8(48)
+    put32(mut info, 32, 0x400) // reparse point attribute
+    let name = std.Vec.zeroed_u8(76)
+    put16(mut name, 0, 5) // parent: root, sequence 5
+    put16(mut name, 6, 5)
+    name[64] = 5
+    name[65] = 1 // Win32 namespace
+    for k in 0..5 { name[66 + k * 2] = "a.txt".byte(k) }
+    let tags: Vec<(u64, bool)> = [(0xA000_000C, true), (0x9000_601A, false)] // symlink; OneDrive placeholder is a real file
+    for (tag, link) in tags {
+        let t = std.Vec.zeroed_u8(4)
+        put32(mut t, 0, tag)
+        let attrs: Vec<(u32, Vec<u8>)> = [(0x10, info.clone()), (0x30, name.clone()), (0x80, std.bytes.of_str("hello")), (0xC0, t)]
+        let .Base(r) = parse_record(record(attrs), 42)? else { assert false; return }
+        assert r.name == "a.txt" && r.num == 42 && r.seq == 7 && r.parent == (5 | (5 << 48)) && r.size == 5 && !r.dir
+        assert r.link == link
+    }
+    // Every cut-off record is refused, never read past its end.
+    let whole = record([(0x10, info.clone()), (0x30, name.clone())])
+    for n in 0..120 { let _ = try parse_record(whole[0..n], 1) }
+}
+
+fn rec(num: u64, seq: u16, parent: u64, parent_seq: u64, name: str, dir: bool, size: u64) -> Rec {
+    Rec { num, seq, parent: parent | (parent_seq << 48), name: name.clone(), dir, has_data: size > 0, size, alloc: size }
+}
+
+test "the tree links parents by sequence and merges extension records" {
+    let recs: Vec<Rec> = [
+        rec(5, 5, 5, 5, ".", true, 0), rec(30, 2, 5, 5, "a", true, 0)
+        rec(31, 1, 30, 2, "f.txt", false, 0) // its $DATA lives in an extension record
+        rec(32, 1, 30, 1, "old.txt", false, 100) // points at an earlier use of record 30: stale
+        rec(33, 1, 5, 5, "b.bin", false, 10)
+    ]
+    let t = mft_build(recs, [ExtRec { base: 31 | (1 << 48), size: 500, alloc: 512 }], "C:\\", ScanOptions { include: [], exclude: [] }, "test", 0)?
+    assert t.nodes.find_index({ n => n.name == "old.txt" }) == .None
+    let .Some(f) = t.nodes.find_index({ n => n.name == "f.txt" }) else { assert false; return }
+    assert t.nodes[t.nodes[f].parent.to_u64()].name == "a" && t.nodes[f].size == 500 && t.nodes[f].alloc == 512
+    assert t.nodes[0].size == 510 && t.nodes[0].files == 2 && t.nodes[0].dirs == 1
+}
+
+test "run lists decode signed steps" {
+    let a = std.Vec.zeroed_u8(80)
+    put16(mut a, 32, 64)
+    // 2 clusters at LCN 10, then 1 cluster at LCN 10-2 = 8.
+    let enc: [u8; 7] = [0x11, 2, 10, 0x11, 1, 0xfe, 0]
+    for k in 0..7 { a[64 + k] = enc[k] }
+    assert runs(a, 4096)? == [Run { logical: 0, phys: 40960, len: 8192 }, Run { logical: 8192, phys: 32768, len: 4096 }]
+}
+
+test "every record in a block is read, free slots are skipped and bad ones are counted" {
+    let name = std.Vec.zeroed_u8(76)
+    put16(mut name, 0, 5)
+    put16(mut name, 6, 5)
+    name[64] = 5
+    name[65] = 1
+    for k in 0..5 { name[66 + k * 2] = "a.txt".byte(k) }
+    let good = record([(0x30, name)])
+    put16(mut good, 4, 48) // fixup array: all zeros, as are the sector tails
+    put16(mut good, 6, 3)
+    let torn = good.clone()
+    torn[1022] = 1
+    let block: Vec<u8> = []
+    for r in [good.clone(), std.Vec.zeroed_u8(1024), good.clone(), torn, good] { for b in r { block.push(b) } }
+    let p = Progress.new()
+    let out = parse_tile(block, 0, block.len(), 1024, 10 * 1024, p)
+    let nums: Vec<u64> = []
+    for x in out { if x is .Base(r) { nums.push(r.num) } }
+    assert nums == [10, 12, 14]
+    assert p.errors.load(.Relaxed) == 1
+}

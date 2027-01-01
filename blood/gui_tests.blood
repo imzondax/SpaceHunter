@@ -1,0 +1,179 @@
+namespace spacehunter
+
+test "packed circles never overlap, and a wide area gets a wide cluster" {
+    let radii: Vec<f64> = [std.f64.sqrt(w) for w in [204.5f64, 171.5, 41.7, 18.5, 8.4, 5.3, 1.8, 1.0, 0.5, 0.2]]
+    for aspect in [1.0f64, 2.5, 0.5] {
+        let c = pack(radii.view_of(), 0.3, aspect)
+        for i in 0..c.len() {
+            for j in 0..i {
+                let dx = c[i].x - c[j].x
+                let dy = c[i].y - c[j].y
+                assert std.f64.sqrt(dx * dx + dy * dy) >= radii[i] + radii[j]
+            }
+        }
+    }
+    let same: Vec<f64> = [1.0 for _ in 0..9u64]
+    let wide_pack = pack(same.view_of(), 0.1, 3.0)
+    let (x0, x1, y0, y1): (f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0)
+    for c in wide_pack {
+        x0 = std.num.min<f64>(x0, c.x)
+        x1 = std.num.max<f64>(x1, c.x)
+        y0 = std.num.min<f64>(y0, c.y)
+        y1 = std.num.max<f64>(y1, c.y)
+    }
+    assert x1 - x0 > (y1 - y0) * 1.5
+}
+
+fn add(mut t: Tree, name: str, parent: u32, size: u64, flags: u8) {
+    t.nodes.push(Node { name: name.clone(), parent, size, alloc: size, flags })
+}
+
+test "the treemap limits depth, merges small tiles and collapses chains" {
+    // root > a > b > c > d > {big file, 30 tiny files}, plus a big file in the root.
+    let t = Tree.new("test", 0)
+    add(mut t, "root", NONE, 0, F_DIR)
+    add(mut t, "a", 0, 0, F_DIR)
+    add(mut t, "top.bin", 0, 600_000, 0)
+    add(mut t, "b", 1, 0, F_DIR)
+    add(mut t, "c", 3, 0, F_DIR)
+    add(mut t, "d", 4, 0, F_DIR)
+    add(mut t, "big.bin", 5, 400_000, 0)
+    for k in 0..30u64 { add(mut t, "tiny$k", 5, 10, 0) }
+    for (n, first, count) in [(0u64, 1u32, 2u32), (1u64, 3u32, 1u32), (3u64, 4u32, 1u32), (4u64, 5u32, 1u32), (5u64, 6u32, 31u32)] {
+        t.nodes[n].first_child = first
+        t.nodes[n].child_count = count
+    }
+    t.aggregate()
+    let tiles = treemap(t, 0, Box4 { x: 0.0, y: 0.0, w: 800.0, h: 500.0 }, .Logical)
+    let rests: u64 = 0
+    for x in tiles {
+        assert x.depth <= MAX_DEPTH
+        assert x.id != 3 && x.id != 4
+        if x.rest > 0 {
+            rests += 1
+            assert x.id == 5 && x.rest == 30 && x.rest_bytes == 300
+        } else {
+            assert !t.name(x.id).starts_with("tiny")
+            if x.id == 1 { assert x.chain_end == 5 }
+        }
+    }
+    assert rests == 1
+    assert tiles.find_index({ x => x.id == 6 }) is .Some(_)
+}
+
+test "treemap areas are proportional and stay inside" {
+    let items: Vec<Weighted> = [Weighted { id: k.to_u32(), w } for (k, w) in [(0u64, 6.0f64), (1u64, 6.0f64), (2u64, 4.0f64), (3u64, 3.0f64), (4u64, 2.0f64), (5u64, 2.0f64), (6u64, 1.0f64)]]
+    let out = squarify(items.view_of(), Box4 { x: 0.0, y: 0.0, w: 600.0, h: 400.0 })
+    assert out.len() == items.len()
+    for k in 0..out.len() {
+        let r = out[k].r
+        assert std.f64.abs(r.w.to_f64() * r.h.to_f64() - items[k].w * 10000.0) < 1.0
+        assert r.x >= -0.01 && r.y >= -0.01 && r.x + r.w <= 600.01 && r.y + r.h <= 400.01
+    }
+}
+
+test "paths shorten on whole folder names" {
+    assert elide_left("C:\\Users\\Robert\\Documents", 18) == "…\\Robert\\Documents"
+    assert elide_left("C:\\Users\\Robert\\Documents", 16) == "…\\Documents"
+    assert elide_left("short", 18) == "short"
+    let p = "C:\\Users\\Robert\\Documents\\Coding\\SpaceHunter"
+    assert elide_middle(p, 60) == p
+    assert elide_middle(p, 30) == "C:\\…\\Coding\\SpaceHunter"
+    assert elide_middle(p, 23) == "C:\\…\\Coding\\SpaceHunter"
+    assert elide_middle(p, 20) == "C:\\…\\SpaceHunter"
+    assert elide_middle("C:\\Users\\averyveryverylongfoldername", 16) == "C:\\…\\avery…rname"
+    assert elide_middle("\\\\server\\share\\a\\b\\c", 18) == "\\\\server\\…\\a\\b\\c"
+    assert leaf("C:\\a\\b\\") == "b" && leaf("E:\\") == "E:"
+    assert parent_of("C:\\a\\b") == "C:\\a" && parent_of("C:\\a") == "C:\\" && parent_of("C:\\") == "C:\\"
+    assert is_drive("E:\\") && !is_drive("E:\\x")
+}
+
+test "Hide names masks every name but keeps the drive and extension" {
+    assert mask_path("C:\\Users\\Ann\\cat.jpg") == "C:\\•••••\\•••••\\•••••.jpg"
+    assert mask_path("\\\\server\\share\\x") == "\\\\•••••\\•••••\\•••••"
+    assert mask_path("C:\\") == "C:\\"
+    assert mask_path(".gitignore") == "•••••"
+}
+
+fn volume(root: str) -> Tree {
+    let t = Tree.new("test", 0)
+    add(mut t, root, NONE, 0, F_DIR)
+    add(mut t, "$$MFT", 0, 64, 0)
+    add(mut t, "System Volume Information", 0, 0, F_DIR)
+    add(mut t, "tracking.log", 2, 20, 0)
+    add(mut t, "Games", 0, 0, F_DIR)
+    add(mut t, "$$RECYCLE.BIN", 0, 0, F_DIR)
+    add(mut t, "save.dat", 4, 5, 0)
+    t
+}
+
+test "system files are protected and named, only at the top of a volume" {
+    let t = volume("E:\\")
+    let got: Vec<bool> = [protected(t, i) for i in 1..7u32]
+    let want: Vec<bool> = [true, true, true, false, true, false]
+    assert got == want
+    assert !protected(t, 0)
+    assert display_name(t, 5, false) == "Recycle Bin" && display_name(t, 4, false) == "Games"
+    assert !protected(volume("E:\\Backup"), 1)
+    assert fmt_share(0, 100) == "0%" && fmt_share(1, 100_000) == "<0.1%" && fmt_share(25, 100) == "25.0%"
+}
+
+fn pick(t: Tree, v: Vec<u32>) -> Vec<u32> {
+    let s: Set<u32> = Set.new()
+    for x in v { s.insert(x) }
+    drop_nested(t, s)
+}
+
+test "a selection drops nested entries and the root, and Shift selects a range" {
+    let t = volume("E:\\")
+    assert pick(t, [0, 4, 6]).is_empty()
+    let a: Vec<u32> = [1, 4]
+    assert pick(t, [1, 4, 6]) == a
+    let b: Vec<u32> = [1, 6]
+    assert pick(t, [1, 6]) == b
+    let order: Vec<u32> = [5, 9, 2, 7]
+    let r: Vec<u32> = [9, 2]
+    assert range_between(order.view_of(), 2, 9) == .Some(r)
+    assert range_between(order.view_of(), 5, 3) is .None
+}
+
+test "drive status levels" {
+    assert level(1000 * GB, 40 * GB) is .Red
+    assert level(100 * GB, 0) is .Red
+    assert level(8000 * GB, 200 * GB) is .Amber
+    assert level(2000 * GB, 100 * GB) is .Amber // exactly 95% used, but not under 100 GB free
+    assert level(1000 * GB, 150 * GB) is .Amber // exactly 85%
+    assert level(1000 * GB, 151 * GB) is .Normal
+    assert level(4000 * GB, 400 * GB) is .Normal
+    assert level(1000 * GB, 800 * GB) is .Normal
+    assert level(0, 0) is .Normal
+}
+
+fn drive(root: str, kind: DriveKind, space: Option<(u64, u64)>) -> Drive { Drive { root: root.clone(), label: "", kind, space } }
+
+test "drives sort by severity then free space, cloud last" {
+    let v: Vec<Drive> = [
+        drive("A:\\", .Cloud, .Some((100 * GB, GB)))
+        drive("B:\\", .Internal, .Some((1000 * GB, 500 * GB)))
+        drive("C:\\", .System, .Some((1000 * GB, 140 * GB)))
+        drive("D:\\", .Internal, .Some((1000 * GB, 300 * GB)))
+        drive("E:\\", .External, .Some((1000 * GB, 10 * GB)))
+        drive("F:\\", .Internal, .None)
+        drive("G:\\", .Network, .Some((1000 * GB, 900 * GB)))
+    ]
+    sort_drives(mut v)
+    let got = ""
+    for x in v { got.push(x.letter()) }
+    assert got == "E:C:D:B:F:A:G:"
+    assert is_cloud_label("Google Drive") && is_cloud_label("OneDrive - Contoso") && !is_cloud_label("Local Disk") && !is_cloud_label("Sandbox")
+    let order: Vec<str> = ["e:", "C:\\"]
+    assert order_of(order, "E:\\") == 0 && order_of(order, "D:\\") == std.u64.MAX
+}
+
+test "times read as ago" {
+    for (secs, want) in [(30i64, "just now"), (120i64, "2 minutes ago"), (3600i64, "1 hour ago"), (86400i64, "yesterday"), (259200i64, "3 days ago"), (7776000i64, "3 months ago"), (69120000i64, "2 years ago")] {
+        assert fmt_ago(secs) == want
+    }
+    assert fmt_elapsed(5) == "0:05" && fmt_elapsed(125) == "2:05"
+    assert snap_key("C:\\Users\\Ann Ö\\") == "c__users_ann_Ö"
+}

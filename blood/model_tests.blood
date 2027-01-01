@@ -1,0 +1,55 @@
+namespace spacehunter
+
+test "parse and format sizes" {
+    assert parse_size("1.5 GB") == .Some(1_610_612_736)
+    assert parse_size("200mb") == .Some(200 << 20)
+    assert parse_size("12") == .Some(12)
+    assert parse_size("x") == .None
+    assert fmt_size(1536) == "1.5 KB"
+    assert fmt_size(1023) == "1023 B"
+    assert fmt_delta(-2048) == "-2.0 KB"
+    assert fmt_count(7) == "7" && fmt_count(1_338_591) == "1,338,591" && fmt_count(100_000) == "100,000"
+}
+
+test "extensions are short, lowercase and never a leading dot" {
+    assert ext_of("Photo.JPG") == .Some("jpg")
+    assert ext_of(".gitignore") == .None && ext_of("noext") == .None && ext_of("dot.") == .None
+    assert ext_of("a.tar.gz") == .Some("gz")
+}
+
+fn small_tree() -> Tree {
+    let t = Tree.new("test", 5)
+    t.exts.push("mp4")
+    t.nodes.push(Node { name: "C:\\x", first_child: 1, child_count: 2, flags: F_DIR })
+    t.nodes.push(Node { name: "a", parent: 0, first_child: 3, child_count: 1, flags: F_DIR })
+    t.nodes.push(Node { name: "small.txt", parent: 0, size: 10, alloc: 4096, files: 1 })
+    t.nodes.push(Node { name: "one.mp4", parent: 1, size: 100, alloc: 4096, files: 1, ext: 1, mtime: -7 })
+    t.aggregate()
+    t
+}
+
+test "totals, paths, removal and folder-only copies" {
+    let t = small_tree()
+    assert t.nodes[0].size == 110 && t.nodes[0].files == 2 && t.nodes[0].dirs == 1 && t.nodes[0].depth == 2
+    assert t.path(3) == "C:\\x\\a\\one.mp4"
+    assert t.children_sorted(0, .Logical) == [1, 2]
+    let f = t.folders_only()
+    assert f.nodes.len() == 2 && f.nodes[0].child_count == 1 && f.nodes[0].size == 110
+    t.remove(1)
+    assert t.nodes[0].size == 10 && t.nodes[3].is_deleted()
+}
+
+test "snapshots survive a round trip and damaged ones are refused" {
+    let t = small_tree()
+    let b = t.encode()
+    let back = Tree.decode(b.view_of())?
+    assert back.nodes.len() == 4 && back.nodes[3].name == "one.mp4" && back.nodes[3].mtime == -7 && back.exts[1] == "mp4"
+    assert (try Tree.decode(b.view_range(0, b.len() - 3))).is_err()
+    t.nodes[3].parent = 9999
+    let bad = t.encode()
+    assert (try Tree.decode(bad.view_of())).is_err()
+    let u = small_tree()
+    u.nodes[1].first_child = 1 // its own child
+    let bad2 = u.encode()
+    assert (try Tree.decode(bad2.view_of())).is_err()
+}

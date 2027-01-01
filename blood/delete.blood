@@ -1,0 +1,272 @@
+/// Deleting: a fast move into the Recycle Bin, the Shell where that is not safe, and a parallel permanent delete.
+/// Methods as described by atlas-filemanager (AGPL, so re-derived from Microsoft docs, no code taken): recycle by
+/// one same-volume rename into $Recycle.Bin plus a v2 $I record, and permanent delete in parallel.
+namespace spacehunter
+
+const ATTR_READONLY: u32 = 1
+
+/// Removes one entry from disk: to the Recycle Bin, or permanently.
+/// A link (junction, symlink, mount point) loses only the link itself, never what it points to.
+pub fn delete_one(path: str, link: bool, dir: bool, permanent: bool) needs { Win, std.tasks.Tasks } fails { WinError } {
+    if !permanent { shell_recycle(path)? }
+    else if link { if Win.remove_dir(wide(path)) == 0 { check(Win.delete_file(wide(path)))? } }
+    else if dir { remove_tree_parallel(path)? }
+    else { check(Win.delete_file(wide(path)))? }
+}
+
+fn check(ok: i32) needs { Win } fails { WinError } { if ok == 0 { fail last_error() } }
+
+/// Recycles through the Shell, as Explorer does; it warns before deleting for good what a bin can't hold.
+/// shortcut: paths over 260 characters are refused here, switch to IFileOperation if that comes up (the fast move takes them).
+fn shell_recycle(path: str) needs { Win } fails { WinError } {
+    // A relative path would be looked up in whatever the current folder is, and the Shell reads "*" and "?" as patterns.
+    if absolute(path) != path || path.contains("*") || path.contains("?") { fail WinError { code: 123 } }
+    if !path_exists(path) { fail last_error() }
+    let list = std.sys.utf8_to_utf16_nul(path)
+    list.push(0) // the list of files ends with a second zero
+    let mem = Win.local_alloc(0, list.len() * 2)
+    if mem == 0 { fail last_error() }
+    defer { let _ = Win.local_free(mem) }
+    Win.copy_in(mem, list, list.len() * 2)
+    // FO_DELETE; silent, no questions, no error boxes, keep in the bin, but warn before a permanent delete.
+    let op = ShellOp { func: 3, files: mem, flags: 0x0004 | 0x0010 | 0x0400 | 0x0200 | 0x0040 | 0x4000 }
+    let r = Win.shell_op(mut op)
+    if r != 0 { fail WinError { code: r.to_u32() } }
+    if op.aborted != 0 { fail WinError { code: 1223 } }
+}
+
+/// The current user's Recycle Bin folder on the volume holding `path`, if the fast move is safe there: a fixed NTFS
+/// drive whose Recycle Bin is on, whose maximum size ("Custom size", MaxCapacity) fits `bytes`, and whose
+/// `$Recycle.Bin\<SID>` folder exists. Bigger deletes go through the Shell, which asks or trims the bin as Windows
+/// always does. (Not SHQueryRecycleBinW: it adds up the whole bin, measured 4 s with 41,000 items in it.)
+/// None means: use the Shell instead.
+pub fn recycle_bin_for(path: str, bytes: u64) -> Option<str> needs { Win } {
+    let buf: Vec<u16> = Vec.filled(512, 0)
+    if Win.volume_path(wide(path), mut buf, 512) == 0 { return .None }
+    let root = from_wide(buf)
+    if drive_type(root) != 3 { return .None } // removable, network, RAM disk: Windows deletes those for real or keeps no bin
+    let .Some((_, fs)) = volume_info(root) else { return .None }
+    if fs != "NTFS" { return .None }
+    let guid = volume_guid(root) ?? ""
+    // "Don't move files to the Recycle Bin" is set
+    if (bitbucket("", "NukeOnDelete") ?? 0) != 0 || (guid != "" && (bitbucket(guid, "NukeOnDelete") ?? 0) != 0) { return .None }
+    // No recorded size limit: unknown, so let the Shell decide.
+    if guid == "" { return .None }
+    let .Some(mb) = bitbucket(guid, "MaxCapacity") else { return .None }
+    let cap = mb.to_u64() << 20
+    if bytes > cap { return .None }
+    let .Some(sid) = user_sid() else { return .None }
+    let bin = join(join(root, "$$Recycle.Bin"), sid)
+    let a = path_attrs(bin)
+    if a == NO_ATTRS || a & ATTR_DIR == 0 || a & ATTR_REPARSE != 0 { return .None }
+    // It must fit in what is left, not just under the maximum.
+    let .Some(used) = bin_used(bin) else { return .None }
+    if bytes <= sat_sub(cap, used) { .Some(bin) } else { .None }
+}
+
+/// Bytes the user's bin holds: the size field (offset 8) of every $I record in it.
+pub fn bin_used(bin: str) -> Option<u64> needs { Win } {
+    let entries = enumerate(bin) catch { _ => return .None }
+    let used: u64 = 0
+    for e in entries {
+        if e.dir || !e.name.starts_with("$$I") { continue }
+        let h = Win.create_file(wide(join(bin, e.name)), 0x8000_0000, SHARE_ALL, .None, OPEN_EXISTING, 0, 0)
+        if h == INVALID_HANDLE { continue }
+        let head = std.Vec.zeroed_u8(16)
+        let got: u32 = 0
+        let ok = Win.read_file(h, mut head, 16, mut got, .None)
+        close_handle(h)
+        if ok == 0 || got != 16 { continue }
+        let size = le64(head, 8)
+        used = if size > U64_MAX - used { U64_MAX } else { used + size }
+    }
+    .Some(used)
+}
+
+/// A DWORD from the user's Recycle Bin settings: global ("" for `guid`) or for one volume.
+fn bitbucket(guid: str, value: str) -> Option<u32> needs { Win } {
+    let key = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\BitBucket"
+    if guid != "" { key.push("\\Volume\\$guid") }
+    let data: u32 = 0
+    let len: u32 = 4
+    // HKEY_CURRENT_USER, RRF_RT_REG_DWORD
+    let r = Win.reg_dword(0xFFFF_FFFF_8000_0001, std.sys.utf8_to_utf16_nul(key), std.sys.utf8_to_utf16_nul(value), 0x10, .None, mut data, mut len)
+    if r == 0 { .Some(data) } else { .None }
+}
+
+/// "{guid}" of the volume mounted at `root`, as the Recycle Bin settings name it.
+fn volume_guid(root: str) -> Option<str> needs { Win } {
+    let buf: Vec<u16> = Vec.filled(64, 0)
+    if Win.volume_name(wide(root), mut buf, 64) == 0 { return .None }
+    // "\\?\Volume{guid}\" -> "{guid}"
+    let name = from_wide(buf)
+    let a: u64 = 0
+    while a < name.len() && name.byte(a) != '{' { a += 1 }
+    let b = a
+    while b < name.len() && name.byte(b) != '}' { b += 1 }
+    if b >= name.len() { .None } else { .Some(name[a..b + 1].clone()) }
+}
+
+/// The current user's SID as text ("S-1-5-21-…"), which names their folder in $Recycle.Bin.
+fn user_sid() -> Option<str> needs { Win } {
+    let token: u64 = 0
+    if Win.open_token(Win.process(), 8, mut token) == 0 { return .None } // TOKEN_QUERY
+    let buf = std.Vec.zeroed_u8(256)
+    let got: u32 = 0
+    let ok = Win.token_info(token, 1, mut buf, 256, mut got) // TokenUser
+    close_handle(token)
+    if ok == 0 { return .None }
+    sid_text(buf[16..std.num.min(got.to_u64(), 256)])
+}
+
+/// TOKEN_USER is a pointer and a flags field (16 bytes); Windows puts the SID it points to right after them.
+pub fn sid_text(b: [u8]) -> Option<str> {
+    if b.len() < 8 || b[0] != 1 || b[1] > 15 || b.len() < 8 + b[1].to_u64() * 4 { return .None }
+    let authority: u64 = 0
+    for k in 2..8 { authority = (authority << 8) | b[k].to_u64() }
+    let s = "S-1-$authority"
+    for k in 0..b[1].to_u64() { s.push("-${le32(b, 8 + k * 4)}") }
+    .Some(s)
+}
+
+/// Windows "$I" record (version 2): what Explorer shows for a recycled item and where Restore puts it back.
+/// Layout: version u64 = 2, size u64, deletion time u64 (FILETIME), path length u32 (UTF-16 units with the
+/// terminating zero), then the original path in UTF-16 with the zero.
+pub fn recycle_info(original: str, size: u64, filetime: u64) -> std.bytes.Bytes {
+    // The plain path, never the \\?\ long form: Explorer shows it and Restore uses it.
+    let path = std.sys.utf8_to_utf16_nul(original)
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(2)
+    b.push_u64_le(size)
+    b.push_u64_le(filetime)
+    b.push_u32_le(path.len().to_u32())
+    for u in path {
+        b.push_byte((u & 255).to_u8())
+        b.push_byte((u >> 8).to_u8())
+    }
+    b
+}
+
+/// SplitMix64
+@overflow(wrap) fn next_random(mut seed: u64) -> u64 {
+    seed += 0x9E37_79B9_7F4A_7C15
+    let z = seed
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 31)
+}
+
+/// Moves `path` into `bin` (from recycle_bin_for, same volume) as $R<tag><ext> with its $I record. One rename,
+/// however big the folder. Links and anything already in the bin are refused (use the Shell): error 50, "not supported".
+/// Returns the $R path the item now has.
+pub fn recycle_into(bin: str, path: str, size: u64) -> str needs { Win, std.sys.Clock } fails { WinError } {
+    let attrs = path_attrs(path)
+    if attrs == NO_ATTRS { fail last_error() }
+    if attrs & ATTR_REPARSE != 0 { fail WinError { code: 50 } }
+    let bin_root = "${std.path.parent_in(.Windows, bin) ?? bin}\\"
+    if std.text.lower("$path\\").starts_with(std.text.lower(bin_root)) { fail WinError { code: 50 } }
+    let ext = ""
+    if attrs & ATTR_DIR == 0 && (std.path.extension_in(.Windows, path) ?? "") != "" { ext = ".${std.path.extension_in(.Windows, path) ?? ""}" }
+    let at = std.sys.Clock.wall().ns.to_u64()
+    let info = recycle_info(path, size, at / 100 + 116_444_736_000_000_000)
+    let seed = at
+    for c in 0..path.len() { seed ^= path.byte(c).to_u64() << ((c % 8) * 8) }
+    let letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    for _ in 0..20 {
+        // 6 characters from A-Z0-9, like the names Windows picks.
+        let tag = ""
+        for _ in 0..6 {
+            let k = next_random(mut seed) % 36
+            tag.push(letters[k..k + 1])
+        }
+        let i_path = join(bin, "$$I$tag$ext")
+        let r_path = join(bin, "$$R$tag$ext")
+        if path_exists(r_path) { continue }
+        let f = Win.create_file(wide(i_path), 0x4000_0000, 0, .None, 1, 0x80, 0) // CREATE_NEW
+        if f == INVALID_HANDLE {
+            let e = last_error()
+            if e.code == 80 { continue } // the name is taken
+            fail e
+        }
+        let put: u32 = 0
+        let wrote = Win.write_file(f, info.view_of(), info.len().to_u32(), mut put, .None)
+        let trouble = last_error()
+        close_handle(f)
+        // Same volume, so this is a rename: no data is copied. Without MOVEFILE_COPY_ALLOWED it fails rather than copy.
+        if wrote != 0 {
+            if Win.move_file(wide(path), wide(r_path), 0) != 0 { return r_path }
+            trouble = last_error()
+        }
+        let _ = Win.delete_file(wide(i_path))
+        fail trouble
+    }
+    fail WinError { code: 80 }
+}
+
+/// Tells Explorer the bin changed, so an open Recycle Bin window and the desktop icon refresh.
+pub fn recycle_bin_changed(bin: str) needs { Win } { Win.shell_changed(0x1000, 5, wide(bin), .None) } // SHCNE_UPDATEDIR, SHCNF_PATHW
+
+/// Empties the Recycle Bin of one drive ("E:\") for good. The caller has asked the user.
+pub fn empty_recycle_bin(root: str) needs { Win } fails { WinError } {
+    let r = Win.empty_bin(.None, std.sys.utf8_to_utf16_nul(root), 7) // no questions, no progress window, no sound
+    if r != 0 { fail WinError { code: r.to_u32() & 0xFFFF } }
+}
+
+@derive(Copy, Eq) enum LeafKind { File, FolderLink }
+struct Leaf { path: str, kind: LeafKind }
+
+/// Permanent delete of a folder tree: lists it without following links, deletes the files on several threads (2 on
+/// spinning disks, up to 12 on SSDs), then removes folders deepest first. Read-only files and folders are cleared
+/// and retried. Fails with the first error, but keeps going past it.
+pub fn remove_tree_parallel(root: str) needs { Win, std.tasks.Tasks } fails { WinError } {
+    let first: Option<WinError> = .None
+    let dirs: Vec<str> = [root.clone()]
+    let leaves: Vec<Leaf> = []
+    let k: u64 = 0
+    while k < dirs.len() {
+        let d = dirs[k].clone()
+        k += 1
+        // An unreadable subfolder is reported, and everything else is still deleted.
+        let entries = enumerate(d) catch { e => {
+            if first.is_none() { first = .Some(e) }
+            continue
+        } }
+        for e in entries {
+            let p = join(d, e.name)
+            if e.dir && !e.link { dirs.push(p) } else { leaves.push(Leaf { path: p, kind: if e.dir { .FolderLink } else { .File } }) }
+        }
+    }
+    // Only a confirmed SSD gets many threads; unknown drives are treated like spinning disks.
+    let threads = if seek_penalty(root) == .Some(false) { std.num.min(std.num.max(std.tasks.Tasks.width(), 4), 12) } else { 2 }
+    // A folder link is removed as an (empty) folder: never what it points to.
+    let codes = std.tasks.for_n_bounded(leaves.len(), threads, { i => remove_writable(leaves[i].path, leaves[i].kind == .FolderLink) })
+    for c in codes { if c != 0 && first.is_none() { first = .Some(WinError { code: c }) } }
+    // Listed level by level, so backwards is deepest first.
+    while k > 0 {
+        k -= 1
+        let c = remove_writable(dirs[k], true)
+        if c != 0 && first.is_none() { first = .Some(WinError { code: c }) }
+    }
+    if first is .Some(e) { fail e }
+}
+
+/// Deletes one file or empty folder; on access denied clears the read-only flag (as Explorer's delete does) and
+/// tries once more. 0, or the Windows error.
+fn remove_writable(path: str, dir: bool) -> u32 needs { Win } {
+    let w = wide(path)
+    let once = if dir { Win.remove_dir(w) } else { Win.delete_file(w) }
+    if once != 0 { return 0 }
+    let code = Win.last_error()
+    if code != 5 { return code }
+    let a = Win.attributes(w)
+    if a == NO_ATTRS || a & ATTR_READONLY == 0 { return code }
+    if Win.set_attributes(w, a ^ ATTR_READONLY) == 0 { return Win.last_error() }
+    let again = if dir { Win.remove_dir(w) } else { Win.delete_file(w) }
+    if again != 0 { 0 } else { Win.last_error() }
+}
+
+/// Re-launches this program elevated with the given arguments.
+pub fn relaunch_as_admin(args: str) -> bool needs { Win, std.sys.Process } {
+    let exe = std.sys.Process.self_path() catch { _ => return false }
+    Win.shell_execute(.None, std.sys.utf8_to_utf16_nul("runas"), wide(exe), .Some(std.sys.utf8_to_utf16_nul(args)), .None, 1) > 32
+}

@@ -1,0 +1,592 @@
+/// The other five views: Breakdown, Files, Duplicates, Clean up and Changes.
+namespace spacehunter
+
+/// A page that scrolls as a whole, filling the space under the scope line.
+fn page(s: App, mut v: ui.View<Msg>, key: str, body: |mut ui.View<Msg>, f32| -> ()) {
+    let w = s.main_w()
+    v.scroll(key, ui.Box { w: .Fixed(w), h: .Fixed(s.main_h() + 4.0) }) { mut v =>
+        v.col("page", ui.Box { w: .Fixed(w - 12.0), h: .Hug, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 20.0 } }) { mut v => body(mut v, w - 12.0) }
+    }
+}
+fn gap(mut v: ui.View<Msg>, key: str, h: f32) { v.spacer("gap-$key", .Fill, .Fixed(h)) }
+fn heading(mut v: ui.View<Msg>, s: str) {
+    gap(mut v, "a-$s", 18.0)
+    title(mut v, "h-$s", s, 16.0)
+    gap(mut v, "b-$s", 8.0)
+}
+/// The mascot over a title and a line: the top of an empty view.
+fn mascot(s: App, mut v: ui.View<Msg>, name: str, body: str) {
+    v.image("logo", ui.Size { w: 72.0, h: 72.0 }, s.logo)
+    v.decorative()
+    gap(mut v, "logo", 8.0)
+    title(mut v, "title", name, 22.0)
+    if body != "" { label(mut v, "body", body, 14.0, WEAK) }
+}
+fn centred(s: App, mut v: ui.View<Msg>, key: str, body: |mut ui.View<Msg>| -> ()) {
+    v.col(key, ui.Box { w: .Fixed(s.main_w()), h: .Hug, align: .Center, gap: 3.0, pad: ui.Insets { left: 0.0, top: max32(s.main_h() * 0.14, 24.0), right: 0.0, bottom: 0.0 } }) { mut v => body(mut v) }
+}
+/// Small text that wraps.
+fn note(mut v: ui.View<Msg>, key: str, s: str, size: f32, c: u32) { v.text_box(key, s, .Fill, .Hug, v.style(ui.Style { font: font(size), color: .Some(rgb(c)) })) }
+/// Text that is a link to something.
+fn link(mut v: ui.View<Msg>, key: str, s: str, name: str, c: u32, move msg: Msg) {
+    v.button_box(key, s, .Hug, .Fixed(22.0), v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), color: .Some(rgb(c)), hover_color: .Some(rgb(ACCENT)), font: font(14.0), radius: 4.0, pad: ui.Insets.all(0.0) }), move msg)
+    v.describe_label(name)
+    v.cursor(.Pointer)
+}
+
+// ---------- Breakdown ----------
+
+/// One line of numbers with a bar: files, size, share. Everything starts at the same x, so the bars line up.
+fn stat(mut v: ui.View<Msg>, w: f32, x: Sum, whole: u64, c: ui.Color) {
+    v.stack("stat", ui.Box { w: .Fixed(w), h: .Fixed(24.0), style: v.style(ui.Style { blocks_input: false }) }) { mut v =>
+        let y: f32 = 2.5
+        let _ = paint_str(mut v, 94.0, y, "${fmt_count(x.count)} files", font(14.0), rgb(WEAK), 1)
+        let _ = paint_str(mut v, 184.0, y, fmt_size(x.bytes), font(14.0), rgb(TEXT), 1)
+        let _ = paint_str(mut v, 244.0, y, fmt_share(x.bytes, whole), font(14.0), rgb(WEAK), 1)
+        let bw = min32(w - 262.0, 420.0)
+        if bw > 20.0 {
+            paint_box(mut v, 260.0, 8.0, bw, 8.0, rgb(HOVER), 4.0)
+            if x.bytes > 0 { paint_box(mut v, 260.0, 8.0, max32(bw * x.bytes.to_f32() / std.num.max<u64>(whole, 1).to_f32(), 3.0), 8.0, c, 4.0) }
+        }
+    }
+}
+
+fn breakdown(s: App, t: Tree, mut v: ui.View<Msg>) {
+    let .Some(st) = s.stats else { return }
+    let r = t.nodes[s.root.to_u64()]
+    let whole: u64 = 0
+    for c in st.categories { whole += c.1.bytes }
+    page(s, mut v, "breakdown") { mut v, w =>
+        let inner = w - 32.0
+        v.row("cards", ui.Box { w: .Fixed(w), h: .Hug, gap: 10.0 }) { mut v =>
+            for (k, x) in [("Size", fmt_size(t.size(s.root, s.mode))), ("Files", fmt_count(r.files)), ("Folders", fmt_count(r.dirs))] {
+                v.col(k, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(16.0, 12.0), style: v.style(ui.Style { radius: CARD_R, bg: .Some(rgb(CARD)) }) }) { mut v =>
+                    label(mut v, "k", k, 13.0, WEAK)
+                    text_in(mut v, "x", fit(mut v, x, strong(28.0), (w - 20.0) / 3.0 - 32.0, .End), strong(28.0), rgb(TEXT))
+                }
+            }
+        }
+        gap(mut v, "details", 6.0)
+        v.row("details", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 4.0 }) { mut v =>
+            glyph(mut v, "a", if s.details { .Down } else { .Right }, 16.0, rgb(WEAK))
+            link(mut v, "b", "Scan details", "Scan details", WEAK, .Details)
+            v.describe(if s.details { ui.EXPANDED } else { 0 }, "")
+        }
+        if s.details {
+            for (k, x) in [("On disk", fmt_size(r.alloc)), ("Cluster slack", fmt_size(r.wasted())), ("Max depth", fmt_count(r.depth.to_u64())), ("Scan time", "${std.text.fmt_f64_fixed_ties_even(t.scan_ms.to_f64() / 1000.0, 2)} s"), ("Backend", t.backend.clone())] {
+                v.row("d-$k", ui.Box { w: .Hug, h: .Fixed(24.0), pad: ui.Insets.xy(20.0, 0.0) }) { mut v =>
+                    v.text_box("k", k, .Fixed(140.0), .Hug, v.style(ui.Style { font: font(14.0), color: .Some(rgb(WEAK)) }))
+                    label(mut v, "x", x, 14.0, TEXT)
+                }
+            }
+        }
+        heading(mut v, "Categories")
+        card(mut v, "categories") { mut v =>
+            for c in st.categories {
+                let open = s.bd_open.contains(c.0)
+                v.row(c.0.name(), ui.Box { w: .Fixed(inner), h: .Fixed(24.0), align: .Center }) { mut v =>
+                    v.row("name", ui.Box { w: .Fixed(168.0), h: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                        icon_btn(mut v, "open", if open { .Down } else { .Right }, "${if open { "Hide" } else { "Show" }} extensions of ${c.0.name()}", if open { "Hide extensions" } else { "Show extensions" }, .None, .Expand(c.0), 20.0)
+                        v.rect("dot", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: v.style(ui.Style { radius: 5.0, bg: .Some(rgb(c.0.color())) }) })
+                        link(mut v, "link", c.0.name(), "Show ${c.0.name()} in Files", TEXT, .Filter(.Some(c.0), .None))
+                    }
+                    stat(mut v, inner - 168.0, c.1, whole, rgb(c.0.color()))
+                }
+                if !open { continue }
+                let exts: Vec<(u32, Sum)> = [x for x in st.exts if s.cats.of(t.exts[x.0.to_u64()]) == c.0]
+                for k in 0..std.num.min<u64>(exts.len(), 25) {
+                    let (e, x) = exts[k]
+                    let name = if e == 0 { "No extension" } else { ".${t.exts[e.to_u64()]}" }
+                    v.row("${c.0.name()}-$e", ui.Box { w: .Fixed(inner), h: .Fixed(24.0), align: .Center }) { mut v =>
+                        v.row("name", ui.Box { w: .Fixed(168.0), h: .Fill, align: .Center, pad: ui.Insets { left: 36.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => link(mut v, "link", fit(mut v, name, font(14.0), 124.0, .End), "Show $name in Files", if e == 0 { WEAK } else { TEXT }, .Filter(.None, .Some(e))) }
+                        stat(mut v, inner - 168.0, x, whole, mix(CARD, c.0.color(), 0.6))
+                    }
+                }
+                if exts.len() > 25 { label(mut v, "more-${c.0.name()}", "         ${exts.len() - 25} smaller extensions: open the category in Files to see them", 12.5, WEAK) }
+            }
+        }
+        // The largest extensions the built-in table doesn't know, with a guess the user can approve.
+        let unknown: Vec<(u32, Sum)> = [x for x in st.exts if x.0 != 0 && s.cats.of(t.exts[x.0.to_u64()]) == Category.Other]
+        if unknown.len() > 0 {
+            heading(mut v, "Unrecognised extensions")
+            note(mut v, "unknown-note", "The largest file types SpaceHunter doesn't know. Approve a suggestion to count them in that category from now on.", 13.0, WEAK)
+            gap(mut v, "unknown", 6.0)
+            card(mut v, "unknown") { mut v =>
+                for k in 0..std.num.min<u64>(unknown.len(), 8) {
+                    let (e, x) = unknown[k]
+                    let ext = t.exts[e.to_u64()].clone()
+                    v.row("u$e", ui.Box { w: .Fixed(inner), h: .Fixed(34.0), align: .Center, gap: 8.0 }) { mut v =>
+                        cell(mut v, "ext", 140.0, false, ".$ext", font(14.0), rgb(TEXT))
+                        cell(mut v, "n", 84.0, true, "${fmt_count(x.count)} files", font(14.0), rgb(WEAK))
+                        cell(mut v, "size", 90.0, true, fmt_size(x.bytes), font(14.0), rgb(TEXT))
+                        v.spacer("g", .Fixed(12.0), .Fixed(1.0))
+                        match suggest_category(ext) {
+                            .Some(c) => {
+                                v.rect("dot", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: v.style(ui.Style { radius: 5.0, bg: .Some(rgb(c.color())) }) })
+                                label(mut v, "guess", "Looks like ${c.name()}", 14.0, TEXT)
+                                btn(mut v, "ok", "Approve", .Second, "Count .$ext files as ${c.name()} from now on", .Approve(e, c), true, 28.0)
+                            }
+                            .None => label(mut v, "guess", "No suggestion", 14.0, WEAK)
+                        }
+                    }
+                }
+            }
+        }
+        heading(mut v, "File age (last modified)")
+        let all: u64 = 0
+        for a in st.age { all += a.bytes }
+        card(mut v, "age") { mut v =>
+            for k in 0..st.age.len() {
+                v.row("a$k", ui.Box { w: .Fixed(inner), h: .Fixed(24.0), align: .Center }) { mut v =>
+                    cell(mut v, "name", 168.0, false, if k < 6 { AGE_NAMES[k] } else { "Unknown" }, font(14.0), rgb(TEXT))
+                    stat(mut v, inner - 168.0, st.age[k], all, age_color(k, 6))
+                }
+            }
+        }
+        if st.owners.len() > 0 {
+            heading(mut v, "Owners (uid)")
+            let sum: u64 = 0
+            for o in st.owners { sum += o.1.bytes }
+            card(mut v, "owners") { mut v =>
+                for k in 0..std.num.min<u64>(st.owners.len(), 20) {
+                    v.row("o$k", ui.Box { w: .Fixed(inner), h: .Fixed(24.0), align: .Center }) { mut v =>
+                        cell(mut v, "name", 168.0, false, "${st.owners[k].0}", font(14.0), rgb(TEXT))
+                        stat(mut v, inner - 168.0, st.owners[k].1, sum, rgb(WEAK))
+                    }
+                }
+            }
+        }
+        heading(mut v, "Folders with the most direct content")
+        card(mut v, "dirs") { mut v =>
+            let shown: u64 = 0
+            for d in st.top_dirs {
+                if shown == 25 { break }
+                if t.nodes[d.0.to_u64()].is_deleted() { continue }
+                shown += 1
+                v.row("f${d.0}", ui.Box { w: .Fixed(inner), h: .Fixed(24.0), align: .Center, gap: 8.0 }) { mut v =>
+                    cell(mut v, "size", 90.0, true, fmt_size(d.1), strong(14.0), rgb(TEXT))
+                    path_link(s, t, mut v, d.0, inner - 98.0, .Left)
+                }
+            }
+        }
+    }
+}
+
+// ---------- Files ----------
+
+fn files_tab(s: App, t: Tree, mut v: ui.View<Msg>) needs { std.sys.Clock } {
+    let w = s.main_w()
+    let second = s.filters_narrow()
+    v.col("filters", ui.Box { w: .Fixed(w), h: .Fixed(s.filters_h()), gap: 8.0, pad: ui.Insets.all(16.0), style: v.style(ui.Style { radius: CARD_R, bg: .Some(rgb(CARD)) }) }) { mut v =>
+        v.row("one", ui.Box { w: .Fill, h: .Fixed(CTRL_H), align: .Center, gap: 8.0 }) { mut v =>
+            input(mut v, "name", "Search names", s.q_name, if s.q_regex { "Regex, e.g. \\.log$$" } else { "Search names" }, .Fixed(200.0), { move x => Msg.Name(x) })
+            chip(mut v, "regex", "Use regex", .None, s.q_regex, "Treat the text as a regular expression", .Some(.Regex))
+            let x = s.main_x() + 16.0 + 208.0 + v.measure_text("Use regex", font(12.5)) + 29.0
+            drop_btn(mut v, "cat", if s.q_cat is .Some(c) { c.name() } else { "Any category" }, s.menu is .FilesCategory, s.q_cat is .Some(_), "", .OpenMenu(.FilesCategory, x, s.top_h() + TABS_H + SCOPE_H + 16.0 + CTRL_H + 6.0))
+            if !second { limits(s, mut v) }
+        }
+        if second { v.row("two", ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, gap: 8.0 }) { mut v => limits(s, mut v) } }
+        v.row("quick", ui.Box { w: .Fill, h: .Fixed(24.0), align: .Center, gap: 8.0 }) { mut v =>
+            for (name, hint, min) in [("Over 100 MB", "Only files of 100 MB or more", "100MB"), ("Over 1 GB", "Only files of 1 GB or more", "1GB")] {
+                let on = std.text.upper(s.q_min.trim()) == min
+                chip(mut v, name, name, .None, on, hint, .Some(.MinSize(if on { "" } else { min.clone() })))
+            }
+            let year = s.q_older.trim() == "365"
+            chip(mut v, "year", "Untouched for a year", .None, year, "Only files not modified for 365 days or more", .Some(.Older(if year { "" } else { "365" })))
+            if s.q_ext is .Some(e) {
+                let ext = t.exts[e.to_u64()].clone()
+                chip(mut v, "ext", "${if e == 0 { "No extension" } else { ".$ext" }}  ✕", .Some(rgb(s.cats.of(ext).color())), true, "Remove the extension filter", .Some(.NoExt))
+            }
+            chip(mut v, "disk", "On disk column", .None, s.files_alloc, "Show the On disk column: space actually allocated on the drive", .Some(.OnDisk))
+        }
+    }
+    if s.q_err != "" {
+        v.row("error", ui.Box { w: .Fill, h: .Fixed(20.0), align: .Center }) { mut v => label(mut v, "t", s.q_err, 13.0, WARN) }
+        v.describe_live_polite()
+    }
+    v.row("count", ui.Box { w: .Fill, h: .Fixed(32.0), align: .Center }) { mut v => label(mut v, "t", "${fmt_count(s.results.len())} files · ${fmt_size(s.results_size)}", 13.0, WEAK) }
+    if s.results.is_empty() {
+        let filtered = s.q_name.trim() != "" || s.q_cat is .Some(_) || s.q_ext is .Some(_) || s.q_min.trim() != "" || s.q_older.trim() != ""
+        if filtered { empty_state(mut v, "No files match", "Try a shorter name, another category, a smaller minimum size or fewer days.") }
+        else { empty_state(mut v, "No files here", "This folder has no files, only folders.") }
+    } else {
+        file_head(s, mut v)
+        rows(s, mut v, .Files, w) { mut v, k => file_line(s, t, mut v, k, s.results[k], false, { p => Msg.FileRow(k, p) }) }
+    }
+    if s.selected.is_empty() { return }
+    v.space()
+    v.row("picked", ui.Box { w: .Fixed(w), h: .Fixed(ACT_H), align: .Center, gap: 8.0, pad: ui.Insets { left: 20.0, top: 0.0, right: 8.0, bottom: 0.0 }, style: v.style(ui.Style { radius: ACT_H / 2.0, bg: .Some(rgb(CARD)) }) }) { mut v =>
+        text_in(mut v, "n", "${fmt_count(s.selected.len())} selected · ${fmt_size(s.picked(t))}", strong(14.0), rgb(TEXT))
+        v.space()
+        btn(mut v, "show", "Open in Explorer", .Second, "", .Reveal(NONE))
+        btn(mut v, "recycle", "Move to Recycle Bin", .Second, "", .Trash(NONE))
+    }
+    gap(mut v, "end", 8.0)
+}
+fn limits(s: App, mut v: ui.View<Msg>) {
+    label(mut v, "a", "Min size", 14.0, WEAK)
+    input(mut v, "min", "Minimum size", s.q_min, "100MB", .Fixed(78.0), { move x => Msg.MinSize(x) })
+    label(mut v, "b", "Not modified for", 14.0, WEAK)
+    input(mut v, "days", "Not modified for, in days", s.q_older, "365", .Fixed(56.0), { move x => Msg.Older(x) })
+    label(mut v, "c", "days", 14.0, WEAK)
+}
+
+// ---------- Duplicates ----------
+
+fn dup_tab(s: App, t: Tree, live: Live, mut v: ui.View<Msg>) needs { std.sys.Clock } {
+    if s.hunt.on {
+        let n = live.hunt.counts()
+        centred(s, mut v, "hunting") { mut v =>
+            mascot(s, mut v, "Hunting for look-alikes…", "")
+            label(mut v, "n", "${fmt_count(n.files)} files compared · ${fmt_size(n.bytes)} read", 14.0, WEAK)
+            v.describe_live_polite()
+            gap(mut v, "a", 16.0)
+            btn(mut v, "stop", "Cancel", .Second, "Stop and show what was found so far", .StopHunt)
+        }
+        return
+    }
+    if s.dup_rows.is_empty() {
+        centred(s, mut v, "start") { mut v =>
+            if s.dup_ran { mascot(s, mut v, "No look-alikes found", "No two files over ${s.dup_min.trim()} have the same content. Try a smaller size.") }
+            else { mascot(s, mut v, "Hunt for look-alikes", "Finds files with exactly the same content, so you can keep one copy and free the rest.") }
+            gap(mut v, "a", 16.0)
+            label(mut v, "only", "Only files bigger than", 13.0, WEAK)
+            gap(mut v, "b", 4.0)
+            v.row("sizes", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 8.0 }) { mut v =>
+                for (x, name) in [("1MB", "1 MB"), ("10MB", "10 MB"), ("100MB", "100 MB")] { chip(mut v, x, name, .None, std.text.upper(s.dup_min.trim()) == x, "", .Some(.DupMin(x.clone()))) }
+                label(mut v, "c", "Custom", 14.0, WEAK)
+                input(mut v, "min", "Smallest file to compare", s.dup_min, "250MB", .Fixed(76.0), { move x => Msg.DupMin(x) })
+            }
+            gap(mut v, "d", 18.0)
+            btn(mut v, "go", "Start the hunt", .Accent, "Files of the same size are compared by a quick hash of their first and last 4 KB,\nthen by a full BLAKE3 hash of their content. Only identical files are matched.", .Hunt, true, 40.0)
+        }
+        return
+    }
+    title(mut v, "sum", "${fmt_size(s.dup_sum.bytes)} can be freed", 22.0)
+    label(mut v, "groups", "${fmt_count(s.dup_sum.count)} groups of identical files · one copy of each always stays", 14.0, WEAK)
+    if s.dup_note != "" { label(mut v, "note", s.dup_note, 13.0, WARN) }
+    if !s.selected.is_empty() { text_in(mut v, "picked", "${fmt_count(s.selected.len())} copies selected · ${fmt_size(s.picked(t))}", strong(14.0), rgb(TEXT)) }
+    gap(mut v, "a", 6.0)
+    v.row("acts", ui.Box { w: .Fill, h: .Fixed(CTRL_H), align: .Center, gap: 8.0 }) { mut v =>
+        // Nothing ticked: the delete buttons take every extra copy, app folders included (the dialog lists and warns).
+        if s.selected.is_empty() {
+            btn(mut v, "pick", "Select extra copies", .Accent, "Selects every copy except the one that stays. Nothing in program, game or system folders is selected", .Extras(.None, false))
+            btn(mut v, "recycle", "Move all extras to Recycle Bin", .Second, "Every copy except the one that stays, including those in program folders. Asks first", .TrashAll(false))
+        } else { btn(mut v, "recycle", "Move extras to Recycle Bin", .Accent, "The ticked copies. Asks first; one copy of each group always stays", .TrashAll(false)) }
+        btn(mut v, "delete", "Delete permanently…", .Second, "Asks first. Skips the Recycle Bin and can't be undone; one copy of each group always stays", .TrashAll(true))
+        btn(mut v, "new", "New hunt", .Second, "Back to the size choice", .NewHunt)
+    }
+    gap(mut v, "b", 8.0)
+    file_head(s, mut v)
+    let w = s.main_w()
+    rows(s, mut v, .Dups, w) { mut v, k =>
+        let d = s.dup_rows[k]
+        if d.file != NONE { file_line(s, t, mut v, k, d.file, s.kept[d.group] == d.file, { p => Msg.DupRow(k, p) }) } else {
+            let g = s.dups[d.group]
+            let n = live_copies(t, g).len()
+            v.row("group$k", ui.Box { w: .Fixed(w), h: .Fixed(ROW_H), align: .Center, gap: 10.0, pad: ui.Insets { left: 44.0, top: 0.0, right: 16.0, bottom: 0.0 }, style: v.style(ui.Style { bg: .Some(rgb(CARD)) }) }) { mut v =>
+                text_in(mut v, "n", "$n copies × ${fmt_size(g.size)}", strong(14.0), rgb(TEXT))
+                label(mut v, "f", "frees ${fmt_size(g.size * (n - 1))}", 14.0, WEAK)
+                if g.files.any({ i => s.dup_app.contains(i) }) { label(mut v, "app", "· in a program or game folder", 14.0, WEAK) }
+                v.space()
+                small_btn(mut v, "extras", "Select extras", false, .Extras(.Some(d.group), false))
+            }
+        }
+    }
+}
+
+// ---------- Clean up ----------
+
+const CLEAN_INFO: [str; 4] = [
+    "Leftovers in Windows and app temp folders"
+    "Web pages and images browsers saved to load faster; they download again when needed"
+    "Windows error reports and memory dumps from crashed apps"
+    "Package downloads that npm, pip, yarn and cargo fetch again on demand"
+]
+
+fn cleanup_tab(s: App, t: Tree, live: Live, mut v: ui.View<Msg>) {
+    let sums: Vec<Sum> = []
+    let total = Sum {}
+    let found: u64 = 0
+    for k in 0..s.clean.len() {
+        let x = Sum {}
+        for i in s.clean[k] { x.add(1, t.nodes[i.to_u64()].size) }
+        sums.push(x)
+        found += x.count
+        if s.clean_on[k] { total.add(x.count, x.bytes) }
+    }
+    page(s, mut v, "cleanup") { mut v, w =>
+        done_banner(s, mut v, w)
+        if found == 0 && !s.del.on {
+            centred(s, mut v, "clean") { mut v =>
+                mascot(s, mut v, "Squeaky clean. No junk found ${scan_place(t)}", "No temporary files, caches or crash dumps older than a week.")
+                gap(mut v, "a", 16.0)
+                v.row("go", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
+                    btn(mut v, "files", "Find large files", .Second, "", .Show(.Files))
+                    btn(mut v, "dups", "Hunt for duplicates", .Second, "", .Show(.Duplicates))
+                }
+            }
+        } else { junk(s, mut v, w, sums, total, t, live) }
+        gap(mut v, "bin", 12.0)
+        card(mut v, "bin") { mut v =>
+            v.row("row", ui.Box { w: .Fixed(w - 32.0), h: .Hug, align: .Center, gap: 16.0 }) { mut v =>
+                v.col("text", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    text_in(mut v, "a", "Recycle Bin", strong(14.0), rgb(TEXT))
+                    note(mut v, "b", "Recycled files still use space. Emptying the bin frees it for good; it can't be undone.", 12.5, WEAK)
+                }
+                if s.emptying { label(mut v, "busy", "Emptying…", 14.0, WEAK) } else { btn(mut v, "empty", "Empty Recycle Bin…", .Second, "Asks first", .EmptyBin, !s.del.on, CTRL_H, true) }
+            }
+        }
+    }
+}
+
+fn junk(s: App, mut v: ui.View<Msg>, w: f32, sums: Vec<Sum>, total: Sum, t: Tree, live: Live) {
+    let inner = w - 32.0
+    card(mut v, "sum") { mut v =>
+        label(mut v, "a", "Can be freed", 13.0, WEAK)
+        text_in(mut v, "b", fmt_size(total.bytes), strong(36.0), rgb(TEXT))
+        label(mut v, "c", "${fmt_count(total.count)} files that apps recreate on demand, untouched for 7+ days.", 14.0, TEXT)
+        gap(mut v, "d", 8.0)
+        if s.del.on {
+            let n = live.del.counts()
+            let f = n.files.to_f32() / std.num.max<u64>(s.del_total.count, 1).to_f32()
+            v.stack("bar", ui.Box { w: .Fixed(inner), h: .Fixed(8.0) }) { mut v =>
+                v.describe_range(f * 100.0, 0.0, 100.0)
+                let fw = max32(inner * f, 8.0)
+                paint_box(mut v, 0.0, 0.0, inner, 8.0, rgb(HOVER), 4.0)
+                paint_box(mut v, 0.0, 0.0, fw, 8.0, rgb(ACCENT), 4.0)
+                // A moving sheen, so it never looks stuck.
+                if !s.still() {
+                    let x = fract((s.ms - s.del.start).to_f32() / 1250.0) * inner
+                    paint_box(mut v, x - 30.0, 0.0, min32(x, fw) - x + 30.0, 8.0, faded(WHITE, 0.24), 4.0)
+                }
+            }
+            label(mut v, "busy", "Cleaning… ${fmt_count(n.files)} of ${fmt_count(s.del_total.count)} items · ${fmt_size(n.bytes)} of ${fmt_size(s.del_total.bytes)}", 14.0, ACCENT)
+        } else { btn(mut v, "clean", "Clean ${fmt_size(total.bytes)}", .Accent, "", .Clean, total.bytes > 0, 40.0) }
+        gap(mut v, "e", 4.0)
+        note(mut v, "f", "Moves the files to the Recycle Bin, so you can restore them. They keep using disk space until the Recycle Bin is emptied.", 12.5, WEAK)
+        label(mut v, "g", "Nothing personal is included.", 12.5, WEAK)
+    }
+    gap(mut v, "groups", 12.0)
+    card(mut v, "groups") { mut v =>
+        for k in 0..sums.len() {
+            let none = sums[k].count == 0
+            let on = s.clean_on[k] && !none // an empty group counts as off
+            v.row("g$k", ui.Box { w: .Fixed(inner), h: .Hug, align: .Center, gap: 10.0, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+                tick(mut v, "on", CLEANUP[k], on, !none, .CleanOn(k))
+                v.col("text", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                    text_in(mut v, "a", CLEANUP[k], strong(14.0), rgb(if on { TEXT } else { WEAK }))
+                    note(mut v, "b", CLEAN_INFO[k], 12.5, WEAK)
+                }
+                if none { label(mut v, "none", "Nothing found", 14.0, WEAK) } else {
+                    cell(mut v, "size", 80.0, true, fmt_size(sums[k].bytes), strong(14.0), rgb(if on { TEXT } else { WEAK }))
+                    cell(mut v, "n", 90.0, true, "${fmt_count(sums[k].count)} ${if sums[k].count == 1 { "file" } else { "files" }}", font(14.0), rgb(WEAK))
+                    icon_btn(mut v, "open", if s.clean_open[k] { .Down } else { .Right }, "${if s.clean_open[k] { "Hide" } else { "Show" }} the files in ${CLEANUP[k]}", if s.clean_open[k] { "Hide the files" } else { "Show the files" }, .None, .CleanOpen(k), 24.0, true)
+                }
+            }
+            if !s.clean_open[k] || none { continue }
+            // The exact files, biggest first; right-click for the usual actions.
+            let list = s.clean[k].clone()
+            list.sort_by({ (a: u32, b: u32) -> std.Ordering => t.nodes[b.to_u64()].size.cmp(t.nodes[a.to_u64()].size) })
+            for j in 0..std.num.min<u64>(list.len(), 100) {
+                v.row("f${list[j]}", ui.Box { w: .Fixed(inner), h: .Fixed(24.0), align: .Center, gap: 8.0, pad: ui.Insets { left: 30.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                    cell(mut v, "size", 72.0, true, fmt_size(t.nodes[list[j].to_u64()].size), font(14.0), rgb(WEAK))
+                    path_link(s, t, mut v, list[j], inner - 110.0, .Middle)
+                }
+            }
+            if list.len() > 100 { label(mut v, "more$k", "          and ${fmt_count(list.len() - 100)} smaller files", 12.5, WEAK) }
+        }
+    }
+}
+
+/// What moved to the Recycle Bin and what space was really freed, kept apart because recycled files still use the disk.
+fn done_banner(s: App, mut v: ui.View<Msg>, w: f32) {
+    if s.del.on || (s.last_delete.is_none() && s.bin_freed.is_none()) { return }
+    let lines: Vec<(str, str)> = []
+    let failed: u64 = 0
+    match s.last_delete {
+        .Some((permanent, done, bytes, bad)) => {
+            failed = bad
+            let sum = "${fmt_size(bytes)} · ${fmt_count(done)} item(s)"
+            if permanent { lines.push(("Space freed", "$sum deleted permanently")) } else {
+                lines.push(("Moved to Recycle Bin", sum))
+                lines.push(("Space freed", match s.bin_freed { .Some(f) => fmt_size(f), .None => "0 B until the Recycle Bin is emptied" }))
+            }
+        }
+        .None => lines.push(("Space freed", "${fmt_size(s.bin_freed ?? 0)} by emptying the Recycle Bin"))
+    }
+    v.row("done", ui.Box { w: .Fixed(w), h: .Hug, align: .Center, gap: 14.0, pad: ui.Insets.xy(18.0, 14.0), style: v.style(ui.Style { radius: CARD_R, bg: .Some(mix(PANEL, PLANETS[0], 0.16)) }) }) { mut v =>
+        v.describe_live_polite()
+        v.row("ok", ui.Box { w: .Fixed(26.0), h: .Fixed(26.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 13.0, bg: .Some(rgb(PLANETS[0])) }) }) { mut v => glyph(mut v, "i", .Check, 20.0, rgb(BASE)) }
+        v.col("text", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            title(mut v, "t", "Done", 18.0)
+            for (k, x) in lines {
+                v.row(k, ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                    cell(mut v, "k", 170.0, false, k, font(14.0), rgb(WEAK))
+                    text_in(mut v, "x", x, strong(14.0), rgb(TEXT))
+                }
+            }
+            if failed > 0 { label(mut v, "bad", "$failed could not be removed (in use or no access); see the status bar.", 14.0, WARN) }
+        }
+        btn(mut v, "x", "Dismiss", .Second, "", .DismissDone)
+    }
+    gap(mut v, "done", 12.0)
+}
+
+// ---------- Changes ----------
+
+/// Never colour alone: every change carries its sign and a word.
+pub fn change_word(c: Change) -> u64 { if c.node.is_none() { 3 } else if !c.existed { 2 } else if c.delta() > 0 { 0 } else { 1 } }
+const WORDS: [str; 4] = ["Grew", "Shrank", "Appeared", "Disappeared"]
+
+fn changes_tab(s: App, t: Tree, mut v: ui.View<Msg>) needs { std.sys.Clock } {
+    let .Some(d) = s.diff else {
+        changes_start(s, mut v)
+        return
+    }
+    let w = s.main_w()
+    let (old, new) = (d.old.size(0, s.mode), t.size(0, s.mode))
+    let counts: [u64; 4] = [0, 0, 0, 0]
+    for c in s.changes { counts[change_word(c)] += 1 }
+    v.row("sum", ui.Box { w: .Fixed(w), h: .Fixed(132.0), align: .Center, pad: ui.Insets.xy(16.0, 12.0), style: v.style(ui.Style { radius: CARD_R, bg: .Some(rgb(CARD)) }) }) { mut v =>
+        v.col("text", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+            v.row("with", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                label(mut v, "a", "Compared with", 14.0, WEAK)
+                drop_btn(mut v, "date", fmt_time(s.diff_at), s.menu is .SnapDate, false, "", .OpenMenu(.SnapDate, s.main_x() + 24.0 + v.measure_text("Compared with", font(14.0)), s.top_h() + TABS_H + SCOPE_H + 12.0 + CTRL_H + 6.0))
+            }
+            v.row("sizes", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+                text_in(mut v, "a", "${fmt_size(old)}  →  ${fmt_size(new)}", strong(22.0), rgb(TEXT))
+                let delta = new.to_i64() - old.to_i64()
+                text_in(mut v, "b", if delta == 0 { "no change" } else { fmt_delta(delta) }, strong(18.0), rgb(if delta == 0 { WEAK } else { TEXT }))
+            }
+            label(mut v, "n", "${counts[0]} grew · ${counts[1]} shrank · ${counts[2]} appeared · ${counts[3]} disappeared${if d.dirs_only { " · folders only (automatic snapshot)" } else { "" }}", 13.0, WEAK)
+        }
+        btn(mut v, "save", "Save snapshot…", .Second, "Keep this scan as a .shs file", .SaveSnapshot, true, CTRL_H, true)
+    }
+    gap(mut v, "a", 8.0)
+    if s.changes.is_empty() {
+        empty_state(mut v, "Nothing changed", "Every folder is the same size as in that snapshot.")
+        return
+    }
+    v.stack("head", ui.Box { w: .Fixed(w), h: .Fixed(HEAD_H) }) { mut v =>
+        head_cell(mut v, "a", "Change", 0.0, 104.0, true)
+        head_cell(mut v, "b", "What", 104.0, 96.0, false)
+        head_cell(mut v, "c", "Before", 200.0, 88.0, true)
+        head_cell(mut v, "d", "Now", 288.0, 88.0, true)
+        head_cell(mut v, "e", "Path", 376.0, 200.0, false)
+    }
+    rows(s, mut v, .Changes, w) { mut v, k =>
+        let c = s.changes[k]
+        let on = c.node is .Some(i) && s.selected.contains(i)
+        let st = row_style(mut v, k, on, false)
+        v.stack_ix(k, ui.Box { w: .Fixed(w), h: .Fixed(ROW_H), style: st }) { mut v =>
+            put_cell(mut v, 0.0, 104.0, true, fmt_delta(c.delta()), strong(14.0), rgb(TEXT), .End)
+            put_cell(mut v, 104.0, 96.0, false, WORDS[change_word(c)], font(14.0), rgb(WEAK), .End)
+            put_cell(mut v, 200.0, 88.0, true, fmt_size(c.old), font(14.0), rgb(WEAK), .End)
+            put_cell(mut v, 288.0, 88.0, true, fmt_size(c.new), font(14.0), rgb(TEXT), .End)
+            put_cell(mut v, 376.0, w - 388.0, false, mask(c.path, s.hide), font(14.0), rgb(TEXT), .Middle)
+            v.describe_label("${mask(c.path, s.hide)}, ${WORDS[change_word(c)]}, ${fmt_delta(c.delta())}")
+        }
+        v.on_input_masked(ui.InputMask.of(.Down), { move e => match press(e) { .Some(p) => ui.Reply<Msg>.Send(.ChangeRow(k, p)), .None => .Pass } })
+    }
+}
+
+/// Nothing to compare with yet: the next step, saving and opening by hand, then the snapshot files used lately.
+fn changes_start(s: App, mut v: ui.View<Msg>) {
+    page(s, mut v, "changes") { mut v, w =>
+        centred(s, mut v, "start") { mut v =>
+            mascot(s, mut v, "Nothing to compare yet", "Scan again later and I'll show you what changed.")
+            if !s.auto_snap { label(mut v, "off", "Automatic snapshots are off (Settings), so save one yourself to compare later.", 12.5, WEAK) }
+            gap(mut v, "a", 16.0)
+            v.row("go", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
+                btn(mut v, "save", "Save snapshot…", .Second, "Keep this scan as a .shs file", .SaveSnapshot)
+                btn(mut v, "pick", "Compare with a file…", .Second, "Pick an earlier .shs snapshot", .CompareSnapshot)
+            }
+        }
+        if s.snaps.is_empty() { return }
+        heading(mut v, "Snapshot files")
+        for (path, name, line) in s.snaps {
+            card(mut v, path) { mut v =>
+                v.row("row", ui.Box { w: .Fixed(w - 32.0), h: .Hug, align: .Center }) { mut v =>
+                    v.col("text", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                        text_in(mut v, "a", name, strong(14.0), rgb(TEXT))
+                        label(mut v, "b", line, 12.0, WEAK)
+                    }
+                    btn(mut v, "go", "Compare", .Second, "", .CompareFile(path.clone()))
+                }
+            }
+            gap(mut v, path, 6.0)
+        }
+    }
+}
+
+// ---------- dialogs ----------
+
+/// A question on the dimmed window. The safe choice comes first; Esc and a click outside take it. Enter never deletes.
+fn dialog(s: App, t: Tree, mut v: ui.View<Msg>) {
+    if s.dialog is .None { return }
+    v.stack("dialog", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(faded(BLACK, 0.5)), fade_enter: true }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .No)
+        v.rect("away", ui.Box { w: .Fill, h: .Fill })
+        v.on_input_masked(ui.InputMask.of(.Down), { move _ => ui.Reply<Msg>.Send(.No) })
+        v.decorative()
+        v.col("centre", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { blocks_input: false }) }) { mut v =>
+            v.col("card", ui.Box { w: .Fixed(488.0), h: .Hug, gap: 6.0, pad: ui.Insets.all(24.0), style: v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(rgb(CARD)), radius: CARD_R, shadow_blur: 40.0, shadow_dy: 10.0, shadow_alpha: 0.47 }) }) { mut v =>
+                v.describe_dialog()
+                match s.dialog {
+                    .Confirm { permanent, items, risky } => {
+                        let total: u64 = 0
+                        let dirs = false
+                        for i in items {
+                            total += t.nodes[i.to_u64()].size
+                            if t.nodes[i.to_u64()].is_dir() { dirs = true }
+                        }
+                        let what = "${fmt_count(items.len())} ${if dirs { "item" } else { "file" }}${if items.len() == 1 { "" } else { "s" }}"
+                        title(mut v, "t", if permanent { "Delete $what permanently?" } else { "Move $what to the Recycle Bin?" }, 20.0)
+                        label(mut v, "s", "${fmt_size(total)} · ${if permanent { "This skips the Recycle Bin and can't be undone." } else { "You can restore them from the Recycle Bin." }}", 14.0, if permanent { DANGER } else { WEAK })
+                        if risky > 0 {
+                            v.col("risk", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(12.0, 8.0), style: v.style(ui.Style { bg: .Some(mix(CARD, WARN, 0.12)), radius: 12.0 }) }) { mut v => note(mut v, "t", "${fmt_count(risky)} of them are in program, game or system folders. Deleting them can stop those apps from working.", 14.0, WARN) }
+                        }
+                        // Every item, name then folder, in a scrolling well.
+                        v.col("well", ui.Box { w: .Fixed(440.0), h: .Hug, pad: ui.Insets.xy(12.0, 8.0), style: v.style(ui.Style { bg: .Some(rgb(PANEL)), radius: 12.0 }) }) { mut v =>
+                            v.stack("fit", ui.Box { w: .Fixed(416.0), h: .Fixed(std.num.min<u64>(items.len(), 5).to_f32() * ROW_H), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                                rows(s, mut v, .Confirm, 416.0) { mut v, k =>
+                                    v.stack_ix(k, ui.Box { w: .Fixed(416.0), h: .Fixed(ROW_H) }) { mut v =>
+                                        let i = items[k]
+                                        let name = display_name(t, i, s.hide)
+                                        let dir = mask(t.path(t.nodes[i.to_u64()].parent), s.hide)
+                                        put_cell(mut v, 0.0, 206.0, false, name, font(13.5), rgb(TEXT), .End)
+                                        put_cell(mut v, 206.0, 198.0, false, dir, font(11.5), rgb(WEAK), .Left)
+                                        v.describe_label("$name in $dir")
+                                    }
+                                }
+                            }
+                        }
+                        if permanent { answers(mut v, "No", "Yes, delete", .Danger) } else { answers(mut v, "Cancel", "Move to Recycle Bin", .Accent) }
+                    }
+                    .EmptyBin { root } => {
+                        title(mut v, "t", "Empty the Recycle Bin on $root?", 20.0)
+                        note(mut v, "a", "This permanently deletes everything you and other apps deleted earlier on this drive.", 14.0, WEAK)
+                        label(mut v, "b", "It can't be undone.", 14.0, DANGER)
+                        answers(mut v, "No", "Yes, empty it", .Danger)
+                    }
+                    .Rename { node: _, name } => {
+                        title(mut v, "t", "Rename", 20.0)
+                        input(mut v, "name", "New name", name, "", .Fixed(440.0), { move x => Msg.NewName(x) }, CTRL_H)
+                        v.key(.Enter, ui.Mods {}, .Yes)
+                        answers(mut v, "Cancel", "Rename", .Accent)
+                    }
+                    .None => {}
+                }
+            }
+        }
+    }
+}
+fn answers(mut v: ui.View<Msg>, safe: str, go: str, kind: Kind) {
+    gap(mut v, "answers", 8.0)
+    v.row("answers", ui.Box { w: .Fixed(440.0), h: .Hug, gap: 8.0 }) { mut v =>
+        v.space()
+        btn(mut v, "no", safe, .Second, "", .No)
+        btn(mut v, "yes", go, kind, "", .Yes)
+    }
+}

@@ -1,0 +1,31 @@
+Package {
+    name: "spacehunter"
+    version: "0.1.0"
+    entry: "spacehunter.main"
+    toolchain: "0.0.30"
+    deps: [
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "image", source: .Blood, allow_ffi: true }
+        Dep { name: "motion", source: .Blood }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "CreateFileW", "CloseHandle", "GetLastError", "NtQueryDirectoryFile", "RtlNtStatusToDosError"
+            "GetDiskFreeSpaceExW", "GetVolumeInformationW", "GetDriveTypeW", "DeviceIoControl", "GetFullPathNameW"
+            "GetVolumePathNameW", "GetVolumeNameForVolumeMountPointW", "GetFileInformationByHandle", "GetFileAttributesW"
+            "ReadFile", "SetFilePointerEx", "SetFileAttributesW", "WriteFile", "DeleteFileW", "RemoveDirectoryW", "MoveFileExW"
+            "RegGetValueW", "GetCurrentProcess", "OpenProcessToken", "GetTokenInformation", "LocalAlloc", "LocalFree", "RtlMoveMemory"
+            "SHFileOperationW", "SHEmptyRecycleBinW", "SHChangeNotify", "ShellExecuteW", "GetEnvironmentVariableW", "IsUserAnAdmin", "SystemParametersInfoW", "ExitProcess"
+            "spacehunter_*"
+        ]
+        windows: Link {
+            c_sources: ["win/shim.c"]
+            c_flags: ["-std=c23", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS"]
+            libs: ["ntdll", "kernel32", "advapi32", "shell32", "comctl32", "dwmapi", "ole32", "user32", "dxguid", "uuid"]
+        }
+    }
+    windows: Windows { icon: "icon.ico", product: "SpaceHunter", description: "Superfast storage analyzer", company: "KG Tech", copyright: "KG Tech" }
+}

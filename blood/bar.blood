@@ -1,0 +1,194 @@
+/// The top bar (Home, File, the location, Filters, Size / On disk, Scan, Settings) and the status bar.
+namespace spacehunter
+
+fn top_bar(s: App, t: Tree, live: Live, mut v: ui.View<Msg>) {
+    v.col("bar", ui.Box { h: .Fixed(s.top_h()), pad: ui.Insets { left: EDGE, top: 16.0, right: EDGE, bottom: 0.0 }, gap: 2.0, style: v.style(ui.Style { bg: .Some(rgb(PANEL)) }) }) { mut v =>
+        let home = s.has_tree && !s.scan.on
+        let brand_w = v.measure_text("SpaceHunter", strong(15.0)) + 58.0
+        let file_w = v.measure_text("File", font(14.0)) + 32.0
+        // The right group is measured first: the location takes what is left.
+        let count = if s.scan.on { "Scanning · ${fmt_count(live.scans[s.scan_id % 4].counts().files)}" } else { "" }
+        let act = if s.scan.on { if s.has_tree { "Cancel" } else { "" } } else if s.shows_root(t) { "Rescan" } else { "Scan" }
+        let act_kind: Kind = if act == "Scan" { .Accent } else { .Second }
+        let right: f32 = CTRL_H
+        if s.has_tree { right += v.measure_text("Filters", font(14.0)) + 49.0 }
+        if count != "" { right += v.measure_text(count, font(13.0)) + 10.0 }
+        if act != "" { right += btn_w(mut v, act, act_kind) + 8.0 }
+        if s.hide { right += v.measure_text("Names hidden", font(12.5)) + 21.0 + 8.0 }
+        let path_w = max32(s.w - EDGE * 2.0 - 16.0 - brand_w - file_w - 24.0 - right, 160.0)
+        v.row("controls", ui.Box { h: .Fixed(BAR_H), align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { radius: BAR_H / 2.0, bg: .Some(rgb(CARD)) }) }) { mut v =>
+            brand(s, mut v, brand_w, home)
+            pill_btn(mut v, "file", "File", file_w, s.menu is .File, .OpenMenu(.File, EDGE + 16.0 + brand_w, MENU_Y))
+            location(s, t, mut v, path_w)
+            if s.has_tree {
+                let active = s.include.trim() != "" || s.exclude.trim() != ""
+                drop_btn(mut v, "filters", "Filters", s.menu is .Filters, active, if active { "Include / exclude patterns are set (used by the next scan)" } else { "Include / exclude patterns for the next scan" }, .OpenMenu(.Filters, s.w - EDGE - 8.0 - right, MENU_Y))
+            }
+            if count != "" {
+                text_in(mut v, "count", count, font(13.0), rgb(TEXT))
+                v.describe_live_polite()
+            }
+            if act == "Cancel" { btn(mut v, "act", act, .Second, "Stop the scan", .CancelScan, true, CTRL_H, true) }
+            else if act != "" {
+                let p = mask(s.path.trim(), s.hide)
+                let hint = if act == "Rescan" { "Scan $p again (F5)" } else if s.path_state == 0 { "Choose a folder or drive first" } else if s.path_state == 2 { "This folder can't be found" } else { "Scan $p (F5)" }
+                btn(mut v, "act", act, act_kind, hint, .Scan, s.path_state == 1, CTRL_H, true)
+            }
+            if s.hide { chip(mut v, "hidden", "Names hidden", .None, true, "File and folder names are masked for screenshots. Click to show them", .Some(.Set(.HideNames))) }
+            icon_btn(mut v, "settings", .Gear, "Settings", "Settings", if s.menu is .Settings { .Some(HOVER) } else { .None }, .OpenMenu(.Settings, s.w - EDGE - 332.0, MENU_Y), CTRL_H, true)
+        }
+        // Inline error under the path field.
+        if s.path_state == 2 {
+            v.row("error", ui.Box { h: .Fixed(20.0), pad: ui.Insets { left: brand_w + file_w + 34.0, top: 3.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                label(mut v, "t", "Can't find this folder. Check the path, or choose one with Browse.", 12.5, DANGER)
+                v.describe_live_polite()
+            }
+        }
+    }
+}
+
+/// The logo and name; with results on screen it is the way Home.
+fn brand(s: App, mut v: ui.View<Msg>, w: f32, home: bool) {
+    v.stack("brand", ui.Box { w: .Fixed(w), h: .Fixed(CTRL_H) }) { mut v =>
+        if home {
+            v.button_box("b", "", .Fill, .Fill, v.style(ui.Style { radius: CTRL_H / 2.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(rgb(RAISED)), focus_for: v.scope_id().child("b") }), .Home)
+            v.describe_label("Home")
+            v.cursor(.Pointer)
+        }
+        v.row("in", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { blocks_input: false }) }) { mut v =>
+            v.image("logo", ui.Size { w: 28.0, h: 28.0 }, s.logo)
+            text_in(mut v, "name", "SpaceHunter", strong(15.0), rgb(TEXT))
+        }
+        if home { tip(mut v, "Home: back to your drives for a new scan", w, CTRL_H) }
+    }
+}
+
+fn pill_btn(mut v: ui.View<Msg>, key: str, s: str, w: f32, open: bool, move msg: Msg) {
+    v.button_box(key, s, .Fixed(w), .Fixed(CTRL_H), v.style(ui.Style { radius: CTRL_H / 2.0, bg: .Some(if open { rgb(HOVER) } else { ui.Color.clear() }), hover_bg: .Some(rgb(RAISED)), color: .Some(rgb(TEXT)), font: font(14.0), text_align: .Some(.Center), pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 8.0 } }), move msg)
+    v.describe(if open { ui.EXPANDED } else { 0 }, "")
+    v.cursor(.Pointer)
+}
+
+/// The location: a breadcrumb of the current folder when results are shown, else the path; a click chooses a folder or
+/// turns it into a text field. The Browse icon is at its right end.
+fn location(s: App, t: Tree, mut v: ui.View<Msg>, w: f32) {
+    let edge = if s.path_state == 2 { rgb(DANGER) } else if s.path_edit { rgb(ACCENT) } else { ui.Color.clear() }
+    v.row("location", ui.Box { w: .Fixed(w), h: .Fixed(CTRL_H), align: .Center, pad: ui.Insets { left: 12.0, top: 0.0, right: 6.0, bottom: 0.0 }, style: v.style(ui.Style { radius: CTRL_H / 2.0, bg: .Some(rgb(BASE)), hover_bg: .Some(mix(BASE, RAISED, 0.45)), border_w: 1.5, border: .Some(edge) }) }) { mut v =>
+        let inner = w - 50.0
+        if s.path_edit {
+            v.field("edit", "Folder, drive or \\\\server\\share", s.path, ui.FieldSpec { w: .Fixed(inner), h: .Fixed(28.0), font: .Some(font(14.0)), style: v.style(ui.Style { color: .Some(rgb(TEXT)), pad: ui.Insets.xy(6.0, 3.0) }) }, { move x => Msg.Path(x) })
+            v.describe_label("Location")
+            v.on_key(.Enter, ui.Mods {}, .PathEnter)
+            v.on_key(.Escape, ui.Mods {}, .PathLeave)
+            v.on_input_masked(ui.InputMask.of(.Blur), { move _ => ui.Reply<Msg>.Send(.PathLeave) })
+        } else if s.shows_root(t) { crumbs(s, t, mut v, inner) } else {
+            let p = s.path.trim().clone()
+            v.stack("path", ui.Box { w: .Fixed(inner), h: .Fixed(28.0) }) { mut v =>
+                let shown = if p == "" { "Choose a folder or drive to scan" } else { fit(mut v, mask(p, s.hide), font(14.0), inner - 12.0, .Middle) }
+                v.button_box("b", shown, .Fill, .Fill, v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), color: .Some(rgb(if p == "" { WEAK } else { TEXT })), font: font(14.0), pad: ui.Insets.xy(6.0, 0.0), radius: 6.0 }), .PathEdit)
+                v.describe_label(if p == "" { "Location: none chosen. Activate to choose a folder" } else { "Location: $p. Activate to choose another folder" })
+                v.cursor(.Pointer)
+                tip(mut v, if p == "" { "Click to choose a folder; cancel the picker to type a path" } else { "${mask(p, s.hide)}\nClick to choose a folder; cancel the picker to type a path" }, inner, 28.0)
+            }
+        }
+        icon_btn(mut v, "browse", .Folder, "Browse for a folder", "Browse for a folder (Ctrl+O)", .None, .Browse, 28.0, true)
+    }
+}
+
+/// Each part opens that folder; a click on the empty space turns the field into an editable path. Parts in the middle
+/// fold into "…" when the path is too long.
+fn crumbs(s: App, t: Tree, mut v: ui.View<Msg>, w: f32) {
+    let chain: Vec<u32> = [s.root]
+    while chain[chain.len() - 1] != 0 { chain.push(t.nodes[chain[chain.len() - 1].to_u64()].parent) }
+    chain.reverse()
+    let f = font(14.0)
+    let names: Vec<str> = [mask(if c == 0 { trim_sep(t.name(0)) } else { t.name(c).to_owned() }, s.hide) for c in chain]
+    let sep = v.measure_text("›", f) + 12.0
+    let widths: Vec<f32> = []
+    let all: f32 = 0.0
+    for n in names {
+        let x = v.measure_text(n, f) + sep
+        widths.push(x)
+        all += x
+    }
+    // Fold from the second part on until the rest fits; the root and the current folder always stay.
+    let room = w - 20.0
+    let fold: u64 = 0
+    while chain.len() - fold > 2 && all + (if fold > 0 { 30.0 } else { 0.0 }) > room {
+        fold += 1
+        all -= widths[fold]
+    }
+    v.stack("crumbs", ui.Box { w: .Fixed(w), h: .Fixed(28.0) }) { mut v =>
+        v.button_box("bg", "", .Fill, .Fill, v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), radius: 6.0 }), .PathEdit)
+        v.describe_label("Current folder: ${t.path(s.root)}. Activate to type a path")
+        v.cursor(.Text)
+        v.row("parts", ui.Box { w: .Hug, h: .Fill, align: .Center, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+            let flat = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), color: .Some(rgb(WEAK)), hover_color: .Some(rgb(TEXT)), font: font(14.0), radius: 4.0, pad: ui.Insets.all(0.0) })
+            for k in 0..chain.len() {
+                if k > 0 && k < fold { continue }
+                let last = k + 1 == chain.len()
+                v.row_ix(k, ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
+                    if k > 0 && k == fold {
+                        v.button_box("fold", "…", .Hug, .Hug, flat, .Root(chain[k]))
+                        v.describe_label("Open ${names[k]}")
+                        v.cursor(.Pointer)
+                    } else if last { text_in(mut v, "here", fit(mut v, names[k], f, max32(room - (all - widths[k]), 24.0), .Middle), f, rgb(TEXT)) } else {
+                        v.button_box("open", names[k], .Hug, .Hug, flat, .Root(chain[k]))
+                        v.describe_label("Open ${names[k]}")
+                        v.cursor(.Pointer)
+                    }
+                    if !last {
+                        v.row("sep", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets.xy(6.0, 0.0) }) { mut v => text_in(mut v, "t", "›", f, faded(WEAK, 0.7)) }
+                        v.decorative()
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------- status bar ----------
+
+/// Work in progress, warnings and hints on the left; the last message and the selection on the right.
+fn status_bar(s: App, t: Tree, live: Live, mut v: ui.View<Msg>) {
+    v.row("status", ui.Box { h: .Fixed(STATUS_H), align: .Center, gap: 10.0, pad: ui.Insets.xy(EDGE + 4.0, 0.0), style: v.style(ui.Style { bg: .Some(rgb(PANEL)) }) }) { mut v =>
+        if s.scan.on {
+            let secs = (s.ms - s.scan.start).to_f64() / 1000.0
+            let p = "${fmt_count(live.scans[s.scan_id % 4].counts().files)} files, ${fmt_count(live.scans[s.scan_id % 4].counts().dirs)} folders, ${fmt_size(live.scans[s.scan_id % 4].counts().bytes)}"
+            let rate = (live.scans[s.scan_id % 4].counts().files.to_f64() / std.num.max<f64>(secs, 0.01)).to_u64()
+            label(mut v, "scan", "Scanning… $p · ${std.text.fmt_f64_fixed_ties_even(secs, 1)} s · ${fmt_count(rate)} files/s", 12.5, TEXT)
+        } else if s.has_tree {
+            if s.hunt.on { label(mut v, "hunt", "Comparing files for duplicates… ${fmt_size(live.hunt.bytes.load(.Relaxed))} read", 12.5, TEXT) }
+            if s.del.on { label(mut v, "del", "Deleting… ${fmt_count(live.del.files.load(.Relaxed))} of ${fmt_count(s.del_total.count)} items", 12.5, TEXT) }
+            if s.emptying { label(mut v, "bin", "Emptying the Recycle Bin…", 12.5, TEXT) }
+            if t.errors > 0 { label(mut v, "errors", "${fmt_count(t.errors)} items could not be read", 12.5, WARN) }
+        } else {
+            for (k, what) in [("F5", "Scan"), ("Ctrl+O", "Browse")] {
+                v.row(k, ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                    v.row("key", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets.xy(5.0, 1.0), style: v.style(ui.Style { bg: .Some(rgb(RAISED)), radius: 4.0 }) }) { mut v => label(mut v, "k", k, 11.5, TEXT) }
+                    label(mut v, "w", what, 12.0, WEAK)
+                }
+            }
+        }
+        v.space()
+        if !s.scan.on && s.status != "" {
+            let st = fit(mut v, s.status, font(12.0), s.w * 0.5, .End)
+            label(mut v, "msg", st, 12.0, WEAK)
+            v.describe_live_polite()
+        }
+        // Explore, Files and Duplicates show the selection in their own bar.
+        if !s.has_tree || s.selected.is_empty() || s.tab is .Explore | .Files || (s.tab is .Duplicates && s.dups.len() > 0) { return }
+        label(mut v, "sel", "${s.selected.len()} selected · ${fmt_size(s.picked(t))}", 12.5, TEXT)
+        if s.selected.len() == 1 {
+            small_btn(mut v, "show", "Show", false, .Reveal(NONE))
+            small_btn(mut v, "rename", "Rename…", false, .Rename(NONE))
+        }
+        small_btn(mut v, "recycle", "Recycle", false, .Trash(NONE))
+        small_btn(mut v, "delete", "Delete…", true, .Delete(NONE))
+    }
+}
+/// A low button for the status bar and group headers; a dangerous one turns coral under the pointer.
+fn small_btn(mut v: ui.View<Msg>, key: str, s: str, danger: bool, move msg: Msg) {
+    v.button_box(key, s, .Hug, .Fixed(22.0), v.style(ui.Style { radius: 11.0, pad: ui.Insets.xy(10.0, 0.0), bg: .Some(rgb(RAISED)), hover_bg: .Some(if danger { faded(DANGER, 0.3) } else { rgb(HOVER) }), color: .Some(rgb(TEXT)), hover_color: .Some(rgb(if danger { DANGER } else { TEXT })), font: font(12.5), text_align: .Some(.Center) }), move msg)
+    v.cursor(.Pointer)
+}

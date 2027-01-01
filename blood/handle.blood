@@ -1,0 +1,1156 @@
+/// What every control does: handle applies one Msg, sync brings the lists and layouts up to date, arrive takes in what
+/// the workers finished, and edit changes the tree itself.
+namespace spacehunter
+
+const NO_DELETE: str = "This is a saved snapshot: rescan to delete or rename, so only what is on disk now is touched"
+/// Most files the Files tab lists.
+const LIMIT: u64 = 100_000
+
+// ---------- where things are (shared by sync and the views) ----------
+
+/// The top bar's tile, and the gaps around it; menus open just under the tile.
+pub const BAR_H: f32 = CTRL_H + 16.0
+pub const TOP_H: f32 = 16.0 + BAR_H + TILE_GAP
+pub const MENU_Y: f32 = 16.0 + BAR_H + 6.0
+pub const STATUS_H: f32 = 30.0
+pub const ROW_H: f32 = 30.0
+/// A tree row: a line of text over its share bar.
+pub const TREE_H: f32 = 48.0
+/// The tree tile's big total, above the column names.
+pub const TREE_TOP: f32 = 96.0
+pub const HEAD_H: f32 = 24.0
+/// The tab row over both tiles, the scope line of a view, and Explore's action bar.
+pub const TABS_H: f32 = CTRL_H + TILE_GAP
+pub const SCOPE_H: f32 = 32.0
+pub const ACT_H: f32 = 52.0
+
+pub fn App.top_h(s: App) -> f32 { if s.path_state == 2 { TOP_H + 20.0 } else { TOP_H } }
+pub fn App.body_h(s: App) -> f32 { max32(s.h - s.top_h() - STATUS_H, 100.0) }
+/// Width of the tree tile: under half the window, never so much that the views get cramped.
+pub fn App.side_w(s: App) -> f32 { clamp32(if s.side > 0.0 { s.side } else { min32(s.w * 0.39, 640.0) }, 320.0, max32(s.w - 560.0, 320.0)) }
+/// Left edge and width of the right panel's content.
+pub fn App.main_x(s: App) -> f32 { EDGE + s.side_w() + TILE_GAP }
+pub fn App.main_w(s: App) -> f32 { max32(s.w - s.main_x() - EDGE, 200.0) }
+/// Height of the two tiles, and what is left under the scope line.
+pub fn App.tile_h(s: App) -> f32 { s.body_h() - TABS_H }
+pub fn App.main_h(s: App) -> f32 { s.tile_h() - SCOPE_H - 4.0 }
+/// The Files filter card: two rows, or three when the panel is narrow.
+pub fn App.filters_narrow(s: App) -> bool { s.main_w() < 840.0 }
+pub fn App.filters_h(s: App) -> f32 { if s.filters_narrow() { 140.0 } else { 104.0 } }
+
+pub fn List.row_h(l: List) -> f32 { if l is .Tree { TREE_H } else { ROW_H } }
+/// Rows of a list that fit on screen.
+pub fn App.fits(s: App, l: List) -> u64 {
+    let h = match l {
+        .Tree => s.tile_h() - TREE_TOP - 12.0
+        .Files => s.main_h() - s.filters_h() - 32.0 - (if s.q_err == "" { 0.0 } else { 20.0 }) - (if s.selected.is_empty() { 0.0 } else { ACT_H + 12.0 })
+        .Dups => s.main_h() - 122.0 - (if s.dup_note == "" { 0.0 } else { 20.0 }) - (if s.selected.is_empty() { 0.0 } else { 20.0 })
+        .Changes => s.main_h() - 140.0
+        .Confirm => 5.0 * ROW_H + HEAD_H
+    }
+    std.num.max<u64>((max32(h - HEAD_H, 0.0) / l.row_h()).to_u64(), 1)
+}
+pub fn App.count(s: App, l: List) -> u64 {
+    match l {
+        .Tree => s.rows.len(), .Files => s.results.len(), .Dups => s.dup_rows.len(), .Changes => s.changes.len()
+        .Confirm => match s.dialog { .Confirm { permanent: _, items, risky: _ } => items.len(), _ => 0 }
+    }
+}
+fn scroll_to(mut s: App, l: List, row: u64) { s.top[l.ix()] = std.num.min<u64>(row, sat_sub(s.count(l), s.fits(l))) }
+
+/// The map or treemap area: its size. The legend row above the treemap wraps.
+pub fn App.stage(s: App, legend_rows: u64) -> (f32, f32) {
+    let legend = if s.treemap { legend_rows.to_f32() * 28.0 + 2.0 } else { 0.0 }
+    (s.main_w() - 24.0, max32(s.tile_h() - legend - ACT_H - 32.0, 80.0))
+}
+/// The legend's chips in rows that fit `w`: chip widths are estimated on the wide side, so a row never overflows.
+pub fn wrap_chips(names: Vec<str>, w: f32) -> Vec<Vec<u64>> {
+    let rows: Vec<Vec<u64>> = [[]]
+    let x: f32 = 0.0
+    for i in 0..names.len() {
+        let cw = chars(names[i]).to_f32() * 7.4 + 36.0
+        if x > 0.0 && x + cw > w {
+            rows.push([])
+            x = 0.0
+        }
+        let last = rows.len() - 1
+        rows[last].push(i)
+        x += cw
+    }
+    rows
+}
+pub fn App.legend_names(s: App, t: Tree) -> Vec<str> {
+    let out: Vec<str> = [c.name() for c in s.legend]
+    if s.tiles.any({ x => x.rest > 0 }) { out.push("Smaller items, merged") }
+    if s.tiles.any({ x => x.rest == 0 && x.depth >= MAX_DEPTH && t.nodes[x.id.to_u64()].is_dir() }) { out.push("Deeper folders: zoom in") }
+    out
+}
+
+// ---------- caches ----------
+
+/// Brings everything the open view shows up to date. Each part has a key of what it was made from, so this is cheap.
+pub fn sync(mut s: App, t: Tree) needs { Win, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if !s.has_tree { return }
+    let r = t.nodes[s.root.to_u64()]
+    if r.is_deleted() || !r.is_dir() { s.root = 0 }
+    let here = "${s.gen} ${s.root} ${s.mode is .Logical} ${s.ver}"
+    let rows = "${s.gen} ${s.mode is .Logical} ${s.exp}"
+    if s.rows_key != rows {
+        s.rows_key = rows
+        tree_rows(mut s, t)
+    }
+    match s.tab {
+        .Explore => {
+            let key = "$here ${s.treemap} ${s.main_w().to_u64()} ${s.main_h().to_u64()}"
+            if s.view_key == key { return }
+            // A new folder (not just a resize) opens with a short zoom, unless one was already started by opening a planet.
+            if !s.treemap && !s.view_key.starts_with("${s.gen} ${s.root} ") && s.ms - s.zoom.start > 100 { s.zoom = Zoom { start: s.ms, from: Box4 { x: -1.0, y: -1.0, w: 0.92, h: 0.0 } } }
+            s.view_key = key
+            s.hover_ix = NO_IX
+            if s.treemap { layout_tiles(mut s, t) } else {
+                let (w, h) = s.stage(0)
+                map_layout(mut s, t, clamp32((w - 56.0) / max32(h - 56.0, 1.0), 0.4, 3.0).to_f64())
+            }
+        }
+        .Breakdown => if s.stats_key != here {
+            s.stats_key = here
+            s.stats = .Some(Stats.compute(t, s.cats, s.root, s.mode, 1000, s.now))
+        }
+        .Files => run_search(mut s, t, here)
+        .Duplicates => dup_rows(mut s, t)
+        .Cleanup => if s.clean_gen != s.gen {
+            s.clean_gen = s.gen
+            s.clean = cleanup(t, s.now, 7)
+        }
+        .Changes => {
+            // Once per scan: compare with the newest earlier automatic snapshot of the same folder.
+            if s.snap_checked != s.gen {
+                s.snap_checked = s.gen
+                s.autos = [x.clone() for x in auto_snapshots(t.name(0)) if x.0 < t.scanned_at]
+                s.snaps = snapshot_files()
+                if s.diff.is_none() && !s.from_snapshot && s.autos.len() > 0 { compare(mut s, t, s.autos[0].1.clone(), true) }
+            }
+            let key = "${s.gen} ${s.mode is .Logical} ${s.diff_at}"
+            if s.changes_key != key && s.diff is .Some(d) {
+                s.changes_key = key
+                s.changes = d.changes(t, s.mode, 5000)
+                s.top[List.Changes.ix()] = 0
+            }
+        }
+    }
+}
+
+/// The open folders as rows. System entries of a volume sit in one "System files" row after everything else.
+fn tree_rows(mut s: App, t: Tree) {
+    s.rows = []
+    s.sys = Sum {}
+    let sys: Vec<u32> = []
+    let top = t.children_sorted(0, s.mode)
+    for c in top {
+        if !is_system_entry(t, c) { continue }
+        sys.push(c)
+        s.sys.count += 1
+        s.sys.bytes += t.size(c, s.mode)
+    }
+    let stack: Vec<(u32, u32)> = [(0, 0)]
+    while (try stack.pop()).ok() is .Some((i, lvl)) {
+        s.rows.push((i, lvl))
+        if !s.expanded.contains(i) { continue }
+        if i == SYS_ROW {
+            for k in 0..sys.len() { stack.push((sys[sys.len() - 1 - k], lvl + 1)) }
+            continue
+        }
+        if i == 0 && sys.len() > 0 { stack.push((SYS_ROW, lvl + 1)) }
+        let kids = t.children_sorted(i, s.mode)
+        for k in 0..kids.len() {
+            let c = kids[kids.len() - 1 - k]
+            if i != 0 || !is_system_entry(t, c) { stack.push((c, lvl + 1)) }
+        }
+    }
+    scroll_to(mut s, .Tree, s.top[0])
+}
+
+/// Biggest children drawn as planets; the rest merge into one asteroid belt.
+const PLANETS_MAX: u64 = 40
+
+/// Planets for the map: the folder's children big enough to read (radius at least 6% of the biggest), plus one belt
+/// (id NONE) for the rest, packed for an area `aspect` wide.
+fn map_layout(mut s: App, t: Tree, aspect: f64) {
+    let kids: Vec<Weighted> = [Weighted { id: c, w: t.size(c, s.mode).to_f64() } for c in t.children_sorted(s.root, s.mode) if t.size(c, s.mode) > 0]
+    s.planets = []
+    s.belt = Sum {}
+    if kids.is_empty() { return }
+    let items: Vec<Weighted> = []
+    let rest: f64 = 0.0
+    for k in kids {
+        if s.belt.count == 0 && items.len() < PLANETS_MAX && std.f64.sqrt(k.w / kids[0].w) >= 0.06 { items.push(k) } else {
+            rest += k.w
+            s.belt.count += 1
+            s.belt.bytes += k.w.to_u64()
+        }
+    }
+    if s.belt.count == 1 {
+        items.push(kids[items.len()])
+        s.belt = Sum {}
+    } else if s.belt.count > 1 {
+        let at = items.find_index({ x => x.w < rest }) ?? items.len()
+        items.push(Weighted { id: NONE, w: rest })
+        shift(mut items, items.len() - 1, at)
+    }
+    // The belt is a symbol for a group, not a size claim (its label says the size): big enough to read as one.
+    let first = std.f64.sqrt(items[0].w)
+    let radii: Vec<f64> = [if x.id == NONE { std.num.max<f64>(std.f64.sqrt(x.w), first * 0.21) } else { std.f64.sqrt(x.w) } for x in items]
+    let at = pack(radii, first * 0.05, aspect)
+    for i in 0..items.len() { s.planets.push(Planet { id: items[i].id, x: at[i].x, y: at[i].y, r: radii[i] }) }
+}
+
+/// Lays the treemap out under its legend; the legend lists the types in it, in the usual order.
+fn layout_tiles(mut s: App, t: Tree) {
+    let rows: u64 = 1
+    loop {
+        let (w, h) = s.stage(rows)
+        s.tiles = treemap(t, s.root, Box4 { x: 0.0, y: 0.0, w, h }, s.mode)
+        let here: Set<Category> = Set.new()
+        for x in s.tiles { if x.rest == 0 && !t.nodes[x.id.to_u64()].is_dir() { let _ = here.insert(s.cats.of(t.ext(x.id))) } }
+        s.legend = [c for c in CATEGORIES if here.contains(c)]
+        let need = wrap_chips(s.legend_names(t), w).len()
+        if need <= rows { break }
+        rows = need
+    }
+    if s.highlight is .Some(c) && s.legend.find_index({ x => x == c }) is .None { s.highlight = .None }
+}
+
+/// Reruns the Files filters when they, the scan, the size mode or the folder changed since the last run.
+fn run_search(mut s: App, t: Tree, here: str) needs { std.tasks.Tasks } {
+    let cat = if s.q_cat is .Some(c) { c.name() } else { "" }
+    let ext = if s.q_ext is .Some(e) { "$e" } else { "" }
+    let key = "$here|${s.q_name}|${s.q_regex}|$cat|$ext|${s.q_min}|${s.q_older}"
+    if s.q_key == key { return }
+    s.q_key = key
+    s.q_err = ""
+    let q = Query { cat: s.q_cat, ext: s.q_ext, within: s.root, files_only: true }
+    // Typed but unreadable is refused, never silently dropped.
+    if s.q_min.trim() != "" {
+        q.min = parse_size(s.q_min)
+        if q.min.is_none() { s.q_err = "Minimum size isn't a size: try 500MB or 2GB" }
+    }
+    if s.q_older.trim() != "" {
+        q.older_days = match whole(s.q_older.trim().clone()) { .Some(n) => if n >= 0 { .Some(n.to_u64()) } else { .None }, .None => .None }
+        if q.older_days.is_none() { s.q_err = "\"Not modified for\" needs a number of days, like 365" }
+    }
+    let pat = s.q_name.trim().clone()
+    if pat != "" {
+        q.name = (try name_regex(if s.q_regex { pat } else { regex_escape(pat) })).ok()
+        if q.name.is_none() { s.q_err = "That isn't a valid regular expression" }
+    }
+    if s.q_err != "" { return }
+    s.results = search(t, s.cats, q, s.mode, s.now, LIMIT)
+    sort_results(mut s, t)
+    s.top[List.Files.ix()] = 0
+    s.status = if s.results.len() == LIMIT { "Showing the largest ${fmt_count(LIMIT)} files: add a filter to see the rest" } else { "" }
+}
+
+/// Plain text as a pattern that matches just that text.
+pub fn regex_escape(s: str) -> str {
+    let out = s.clone()
+    for m in ["\\", ".", "+", "*", "?", "(", ")", "|", "[", "]", "{", "}", "^", "$$"] { out = out.replace(m, "\\$m") }
+    out
+}
+
+fn sort_results(mut s: App, t: Tree) {
+    let v = std.mem.replace(mut s.results, [])
+    match s.sort {
+        .Name => v.sort_by_key({ i => std.text.lower(t.nodes[i.to_u64()].name) })
+        .Size => v.sort_by_key({ i => t.nodes[i.to_u64()].size })
+        .Alloc => v.sort_by_key({ i => t.nodes[i.to_u64()].alloc })
+        .Modified => v.sort_by_key({ i => t.nodes[i.to_u64()].mtime })
+    }
+    if s.sort_down { v.reverse() }
+    s.results_size = 0
+    for i in v { s.results_size += t.size(i, s.mode) }
+    s.results = move v
+}
+
+// ---------- duplicates ----------
+
+fn live_copies(t: Tree, g: DupGroup) -> Vec<u32> { [i for i in g.files if !t.nodes[i.to_u64()].is_deleted()] }
+
+/// The copy of a group that stays: the user's pick, else one in a program or game folder, else the newest.
+pub fn kept_copy(t: Tree, live: Vec<u32>, pick: Option<u32>, apps: Set<u32>) -> u32 {
+    if pick is .Some(k) && !t.nodes[k.to_u64()].is_deleted() { return k }
+    let best = NONE
+    for i in live {
+        if apps.contains(i) { return i }
+        if best == NONE || t.nodes[i.to_u64()].mtime >= t.nodes[best.to_u64()].mtime { best = i }
+    }
+    best
+}
+
+/// Groups that still have two or more copies, most space to free first, as rows; and the copy each keeps.
+fn dup_rows(mut s: App, t: Tree) {
+    let key = "${s.gen} ${s.ver} ${s.dups.len()}"
+    if s.dup_key != key {
+        s.dup_key = key
+        s.dup_rows = []
+        s.dup_sum = Sum {}
+        s.dup_files = Set.new()
+        s.kept = []
+        let order: Vec<(u64, u64)> = []
+        for g in 0..s.dups.len() {
+            let live = live_copies(t, s.dups[g])
+            s.kept.push(kept_copy(t, live, (try s.dup_keep.get(g)).ok(), s.dup_app))
+            if live.len() > 1 { order.push((s.dups[g].size * (live.len() - 1), g)) }
+        }
+        order.sort_by({ (a: (u64, u64), b: (u64, u64)) -> std.Ordering => b.0.cmp(a.0) })
+        for (bytes, g) in order {
+            s.dup_sum.count += 1
+            s.dup_sum.bytes += bytes
+            s.dup_rows.push(DupLine { group: g, file: NONE })
+            for i in live_copies(t, s.dups[g]) {
+                s.dup_rows.push(DupLine { group: g, file: i })
+                let _ = s.dup_files.insert(i)
+            }
+        }
+        scroll_to(mut s, .Dups, s.top[List.Dups.ix()])
+    }
+    // Here the selection means copies: a folder picked in the tree or another tab must not ride along into a delete.
+    if s.dup_rows.len() > 0 { for i in [x for x in s.selected.items_view() if !s.dup_files.contains(x)] { let _ = s.selected.remove(i) } }
+}
+
+/// Selects every copy but the kept one, in one group or all. Copies in program, game or system folders are left out
+/// unless `apps`.
+fn select_extras(mut s: App, t: Tree, only: Option<u64>, apps: bool) {
+    dup_rows(mut s, t)
+    let skipped: u64 = 0
+    for g in 0..s.dups.len() {
+        if only is .Some(o) && o != g { continue }
+        if s.kept[g] == NONE { continue }
+        for i in live_copies(t, s.dups[g]) {
+            if i == s.kept[g] { continue }
+            if s.dup_app.contains(i) && !apps { skipped += 1 } else { let _ = s.selected.insert(i) }
+        }
+    }
+    s.dup_note = if skipped > 0 { "$skipped copies are in program, game or system folders, so they weren't selected. An app may need them." } else { "" }
+}
+
+// ---------- snapshots ----------
+
+/// The snapshot files used lately that still exist: (path, name, "Saved … · size · folder").
+fn snapshot_files() -> Vec<(str, str, str)> needs { Win, std.sys.Fs, std.sys.Clock } {
+    let out: Vec<(str, str, str)> = []
+    for p in load_list("snapshots.txt") {
+        let .Some(m) = (try std.sys.Fs.stat(p)).ok() else { continue }
+        out.push((p.clone(), leaf(p), "Saved ${fmt_time(m.modified.ns / 1_000_000_000)} · ${fmt_size(m.len)} · ${elide_left(parent_of(p), 60)}"))
+    }
+    out
+}
+
+/// Compares with a snapshot. An automatic one is not added to the recent snapshot files.
+fn compare(mut s: App, t: Tree, path: str, auto: bool) needs { Win, std.sys.Fs, std.sys.Clock } {
+    let old = load_tree(path) catch { e => {
+        s.status = "Could not open snapshot: ${e.text}"
+        return
+    } }
+    s.diff_at = old.scanned_at
+    s.diff = .Some(Diff.new(move old, t))
+    s.changes_key = ""
+    if auto { return }
+    remember("snapshots.txt", path)
+    s.snaps = snapshot_files()
+    s.tab = .Changes
+}
+
+fn pick_file(mut s: App, title: str, dirs: bool, from: str) -> Option<str> needs { ui.desktop.Host } {
+    let opts = ui.desktop.OpenFileOptions { title: .Some(title.clone()), can_choose_files: !dirs, can_choose_directories: dirs, allowed_extensions: if dirs { [] } else { ["shs"] } }
+    if from != "" { opts.directory = .Some(from.clone()) }
+    let r = ui.desktop.open_files(opts) catch { e => {
+        s.status = "The file dialog could not open: $e"
+        return .None
+    } }
+    let .Some(v) = r else { return .None }
+    if v.is_empty() { .None } else { .Some(v[0].clone()) }
+}
+fn pick_save(mut s: App, name: str, ext: str) -> Option<str> needs { ui.desktop.Host } {
+    ui.desktop.save_file(ui.desktop.SaveFileOptions { default_name: .Some(name.clone()), allowed_extensions: [ext.clone()] }) catch { e => {
+        s.status = "The file dialog could not open: $e"
+        return .None
+    } }
+}
+
+fn export_report(mut s: App, t: Tree, f: Format) needs { ui.desktop.Host, std.sys.Clock, std.sys.Fs } {
+    let ext = match f { .Html => "html", .Json => "json", .Csv => "csv", .Text => "txt" }
+    let .Some(p) = pick_save(mut s, "spacehunter-report.$ext", ext) else { return }
+    let stats = Stats.compute(t, s.cats, 0, s.mode, 1000, s.now) // the report covers the whole scan, not the open folder
+    let ex = Extras { diff: std.mem.replace(mut s.diff, .None), dupes: .None, search: .None, top: 100, depth: 3 }
+    if s.dups.len() > 0 { ex.dupes = .Some(s.dups.clone()) }
+    if s.results.len() > 0 { ex.search = .Some(s.results.clone()) }
+    let out = render(f, t, report(t, stats, s.mode, ex), 0xFFFF_FFFF)
+    s.diff = std.mem.replace(mut ex.diff, .None)
+    s.status = "Exported $p"
+    std.sys.Fs.write(p, out.into_vec()) catch { e => s.status = "Export failed: ${io_text(e)}" }
+}
+
+// ---------- scanning and moving about ----------
+
+/// Checks the path in the field, once per edit. Network paths are not checked while typing: an offline server would
+/// freeze each keystroke. The scan reports them.
+fn check_path(mut s: App) needs { Win } {
+    let p = s.path.trim().clone()
+    s.path_state = if p == "" { 0 } else if p.starts_with("\\\\") || path_exists(p) { 1 } else { 2 }
+}
+
+fn start_scan(mut s: App, live: Live) needs { Win } {
+    if s.scan.on { return }
+    check_path(mut s)
+    let p = s.path.trim().clone()
+    if s.path_state != 1 {
+        s.status = if p == "" { "Choose a folder or drive to scan" } else { "Can't find $p" }
+        return
+    }
+    let opts = ScanOptions.new(globs_in(s.include), globs_in(s.exclude)) catch { e => {
+        s.status = "Bad filter: ${e.pattern}"
+        return
+    } }
+    opts.use_mft = s.use_mft
+    opts.hidden = s.show_hidden
+    // A cancelled scan winds down in the background and keeps its counters until then.
+    let id = s.scan_id + 1
+    while id < s.scan_id + 5 && s.slots[id % 4] { id += 1 }
+    if s.slots[id % 4] {
+        s.status = "Earlier scans are still stopping: try again in a moment"
+        return
+    }
+    s.scan_id = id
+    s.slots[id % 4] = true
+    live.scans[id % 4].reset()
+    live.scans[id % 4].set_cancel(false)
+    // Whole drive: its used space is the finish line for the progress bar (approximate: filters and hidden files skip some).
+    s.scan_goal = 0
+    if is_drive(p) && disk_space(p) is .Some(d) { s.scan_goal = d.0 - d.1 }
+    s.scan = Running { on: true, start: s.ms }
+    s.status = ""
+    s.path_edit = false
+    s.path_before = ""
+    let _ = live.jobs.send(.Scan { id, root: p, opts: move opts, keep: if s.auto_snap { s.snap_keep } else { 0 } })
+}
+fn globs_in(text: str) -> Vec<str> { [x.trim().clone() for x in text.replace(";", ",").split(",") if x.trim() != ""] }
+
+/// Reads drives and quick access again in the background; the current data stays on screen until the new arrives.
+fn refresh_home(mut s: App, live: Live) {
+    if s.home_busy { return }
+    s.home_busy = true
+    let _ = live.jobs.send(.Home)
+}
+
+fn remember_view(s: App) needs { Win, std.sys.Fs } { write_app_file("view.txt", "${s.tab.name()}\t${if s.treemap { "treemap" } else { "map" }}") }
+
+/// Moves the current folder. Anything but Back and Forward forgets the way forward.
+fn go_to(mut s: App, i: u32) {
+    if i == s.root { return }
+    s.root = i
+    s.fwd = []
+}
+/// Opens the map zoomed by `k`, from a point inside it or (-1, -1) for its centre; it settles to its real size.
+fn zoom_map(mut s: App, x: f32, y: f32, k: f32) { s.zoom = Zoom { start: s.ms, from: Box4 { x, y, w: k, h: 0.0 } } }
+
+fn can_go(s: App) -> bool { s.has_tree && s.tab is .Explore && s.dialog is .None }
+
+fn select_only(mut s: App, i: u32) {
+    s.selected = Set.new()
+    let _ = s.selected.insert(i)
+    s.anchor = i
+}
+/// A click on a row: Shift selects the range from the last plain or Ctrl click, Ctrl toggles, Ctrl+Shift adds the range.
+fn click(mut s: App, order: Vec<u32>, i: u32, p: Press) {
+    if p.shift && s.anchor != NONE && range_between(order, s.anchor, i) is .Some(r) {
+        if !p.ctrl { s.selected = Set.new() }
+        for x in r { let _ = s.selected.insert(x) }
+    } else if p.ctrl {
+        flip(mut s.selected, i)
+        s.anchor = i
+    } else { select_only(mut s, i) }
+}
+fn flip(mut set: Set<u32>, i: u32) { if !set.remove(i) { let _ = set.insert(i) } }
+
+/// Opens the folders above an entry in the tree and scrolls to it.
+fn show_in_tree(mut s: App, t: Tree, i: u32) {
+    if protected(t, i) { let _ = s.expanded.insert(SYS_ROW) }
+    let p = t.nodes[i.to_u64()].parent
+    while p != NONE {
+        let _ = s.expanded.insert(p)
+        p = t.nodes[p.to_u64()].parent
+    }
+    s.exp += 1
+    s.rows_key = "${s.gen} ${s.mode is .Logical} ${s.exp}"
+    tree_rows(mut s, t)
+    if s.rows.find_index({ r => r.0 == i }) is .Some(k) && (k < s.top[0] || k >= s.top[0] + s.fits(.Tree)) { scroll_to(mut s, .Tree, sat_sub(k, s.fits(.Tree) / 2)) }
+}
+
+fn explorer(args: str) needs { Win } { let _ = Win.shell_execute(.None, wide_text("open"), wide_text("explorer.exe"), .Some(wide_text(args)), .None, 1) }
+fn wide_text(s: str) -> Vec<u16> { std.sys.utf8_to_utf16_nul(s) }
+
+/// Asks before deleting the selection (or `i`, when it is not part of it).
+fn ask_delete(mut s: App, t: Tree, i: u32, permanent: bool) {
+    if s.from_snapshot {
+        s.status = NO_DELETE
+        return
+    }
+    if i != NONE && !s.selected.contains(i) { select_only(mut s, i) }
+    let all = drop_nested(t, s.selected)
+    let items: Vec<u32> = [x for x in all if !protected(t, x)]
+    if items.len() < all.len() { s.status = "${all.len() - items.len()} system item(s) left out: Windows needs them, so they can't be deleted" }
+    if s.dups.len() > 0 {
+        s.dup_key = "" // the kept copies must match the tree as it is now
+        let tab = s.tab
+        let mine = s.selected.clone()
+        dup_rows(mut s, t)
+        s.selected = move mine
+        s.tab = tab
+        let spared = spare_one(t, s.dups, mut items, s.kept)
+        if spared > 0 { s.status = "Kept one copy of $spared duplicate group(s): every copy was selected" }
+    }
+    if items.is_empty() { return }
+    let risky: u64 = 0
+    for x in items { if in_app_folder(t, x) { risky += 1 } }
+    s.top[List.Confirm.ix()] = 0
+    s.dialog = .Confirm { permanent, items, risky }
+}
+
+fn start_delete(mut s: App, t: Tree, items: Vec<u32>, permanent: bool, live: Live) {
+    if s.del.on {
+        s.status = "Still deleting, try again when it finishes"
+        return
+    }
+    let todo: Vec<Doomed> = []
+    s.del_total = Sum {}
+    for i in items {
+        if protected(t, i) { continue } // last line of defence: system files are never deleted
+        let n = t.nodes[i.to_u64()]
+        todo.push(Doomed { node: i, path: t.path(i), link: n.is_link(), dir: n.is_dir(), size: n.size })
+        s.del_total.count += 1
+        s.del_total.bytes += n.size
+    }
+    s.status = "${if permanent { "Deleting" } else { "Recycling" }} ${todo.len()} item(s)…"
+    s.last_delete = .None
+    s.bin_freed = .None
+    live.del.reset()
+    s.del = Running { on: true, start: s.ms }
+    let _ = live.jobs.send(.Delete { todo: move todo, permanent, tree_id: (t.scanned_at, t.nodes.len()) })
+}
+
+fn rename_entry(mut s: App, t: Tree, i: u32, text: str) needs { Win } {
+    let name = text.trim().clone()
+    if name == "" || name.contains("/") || name.contains("\\") {
+        s.status = "Invalid name"
+        return
+    }
+    let from = t.path(i)
+    let to = join(parent_of(from), name)
+    // Windows names ignore case: "a.JPG" -> "a.jpg" finds itself, which is not a clash.
+    if path_exists(to) && std.text.lower(name) != std.text.lower(t.nodes[i.to_u64()].name) {
+        s.status = "$to already exists"
+        return
+    }
+    if Win.move_file(wide(from), wide(to), 0) == 0 {
+        s.status = "Rename failed: ${last_error().text()}"
+        return
+    }
+    s.status = "Renamed to $name"
+    s.edits.push(.Rename { node: i, name })
+}
+
+// ---------- messages ----------
+
+pub fn handle(mut s: App, t: Tree, live: Live, move m: Msg, mut cmds: ui.Cmds<Msg>)
+    needs { Win, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks, ui.desktop.Host } {
+    s.ms = std.time.wall_ns() / 1_000_000
+    s.now = s.ms / 1000
+    // Choosing something in a menu closes it.
+    let stays = m is .Tick | .Resized(_, _, _) | .OpenMenu(_, _, _) | .Hover(_, _, _, _) | .Set(_) | .SnapKeep(_) | .Include(_) | .Exclude(_) | .Column(_) | .Scroll(_, _)
+    if !stays { s.menu = .None }
+    match m {
+        .Tick => {}
+        .Resized(w, h, focused) => {
+            s.w = w
+            s.h = h
+            // Free space is read again when the window regains focus (files may have changed meanwhile).
+            if focused && !s.focused && !s.has_tree { refresh_home(mut s, live) }
+            s.focused = focused
+        }
+        .CloseAsked => if s.del.on { s.status = "Still deleting: close SpaceHunter when it has finished" } else { s.quit = true }
+        .Home => {
+            live.hunt.set_cancel(true)
+            s.hunt.on = false
+            s.has_tree = false
+            s.edits.push(.Drop)
+            s.diff = .None
+            s.changes = []
+            s.selected = Set.new()
+            s.status = ""
+            s.home = .None
+            refresh_home(mut s, live)
+        }
+        .Path(p) => {
+            s.path = p
+            check_path(mut s)
+        }
+        .PathEdit => if s.shows_root(t) {
+            s.path_before = s.path.clone()
+            s.path = t.path(s.root)
+            s.path_edit = true
+            check_path(mut s)
+        } else { browse(mut s, true) }
+        .PathEnter => start_scan(mut s, live)
+        .PathLeave => if s.path_edit {
+            s.path_edit = false
+            // Typing over the breadcrumb and leaving without Enter keeps the scanned location.
+            if s.path_before != "" { s.path = std.mem.replace(mut s.path_before, "") }
+            check_path(mut s)
+        }
+        .Browse => browse(mut s, false)
+        .Include(x) => s.include = x
+        .Exclude(x) => s.exclude = x
+        .Mode(x) => s.mode = x
+        .Scan => start_scan(mut s, live)
+        .CancelScan => if s.scan.on {
+            // The worker is told to stop and winds down in the background; its result is never used. Earlier results stay.
+            live.scans[s.scan_id % 4].set_cancel(true)
+            s.scan.on = false
+            s.status = "Scan cancelled"
+            refresh_home(mut s, live)
+        }
+        .OpenMenu(menu, x, y) => {
+            s.menu = if s.menu == menu { .None } else { menu }
+            s.menu_x = x
+            s.menu_y = y
+        }
+        .CloseMenu => {}
+        .Set(x) => match x {
+            .Playful => {
+                s.playful = !s.playful
+                set_marker("playful-off", !s.playful)
+            }
+            .HideNames => s.hide = !s.hide
+            .AutoSnap => {
+                s.auto_snap = !s.auto_snap
+                set_marker("snapshots-off", !s.auto_snap)
+            }
+            .HiddenFiles => {
+                // Hidden items are left out of the scan, so sizes and every view agree; switching rescans.
+                s.show_hidden = !s.show_hidden
+                if s.has_tree { start_scan(mut s, live) }
+            }
+            .UseMft => s.use_mft = !s.use_mft
+        }
+        .SnapKeep(x) => if whole(x.trim().clone()) is .Some(n) && n >= 1 && n <= 100 {
+            s.snap_keep = n.to_u64()
+            write_app_file("snapshot-limit.txt", "$n")
+        }
+        .Restart => if s.del.on { s.status = "Still deleting: restart when it has finished" } else {
+            // Results open: the elevated copy rescans the same folder. A trailing backslash would escape the closing quote.
+            let p = if s.path.ends_with("\\") { "${s.path}\\" } else { s.path.clone() }
+            if relaunch_as_admin(if s.has_tree { "\"$p\"" } else { "" }) { s.quit = true }
+        }
+        .OpenSnapshot => if pick_file(mut s, "Open snapshot", false, "") is .Some(p) {
+            match try load_tree(p) {
+                .Ok(x) => {
+                    remember("snapshots.txt", p)
+                    s.edits.push(.New { tree: move x, snapshot: true })
+                }
+                .Err(e) => s.status = "Could not open snapshot: ${e.text}"
+            }
+        }
+        .SaveSnapshot => if pick_save(mut s, "scan.shs", "shs") is .Some(p) {
+            match try save_tree(t, p) {
+                .Ok(_) => {
+                    remember("snapshots.txt", p)
+                    s.snaps = snapshot_files()
+                    s.status = "Snapshot saved: $p"
+                }
+                .Err(e) => s.status = "Save failed: ${e.text}"
+            }
+        }
+        .CompareSnapshot => if pick_file(mut s, "Compare with snapshot", false, "") is .Some(p) { compare(mut s, t, p, false) }
+        .CompareFile(p) => compare(mut s, t, p, false)
+        .PickSnap(k) => if k < s.autos.len() { compare(mut s, t, s.autos[k].1.clone(), true) }
+        .Export(f) => export_report(mut s, t, f)
+        .ScanPath(p) => {
+            s.path = p
+            start_scan(mut s, live)
+        }
+        .PickDrive(p) => pick_drive(mut s, live, p)
+        .OpenPath(p) => explorer("\"${if p.ends_with("\\") { "$p\\" } else { p.clone() }}\"")
+        .HidePath(p) => {
+            set_home_hidden(p, true)
+            refresh_home(mut s, live)
+        }
+        .DismissTip => {
+            s.admin_tip = false
+            write_app_file("admin-tip-dismissed", "")
+        }
+        .Drag(sec, k, kind, dx, dy, over) => drag_card(mut s, live, sec, k, kind, dx, dy, over)
+        .Show(x) => {
+            s.tab = x
+            remember_view(s)
+        }
+        .Treemap(x) => {
+            s.treemap = x
+            remember_view(s)
+        }
+        .Root(i) => go_to(mut s, i)
+        .Up => go_to(mut s, t.nodes[s.root.to_u64()].parent)
+        .Back => if can_go(s) && s.root != 0 {
+            s.fwd.push(s.root)
+            s.root = t.nodes[s.root.to_u64()].parent
+            zoom_map(mut s, -1.0, -1.0, 1.15) // zooming out: the view settles from slightly larger
+        }
+        .Forward => if can_go(s) && (try s.fwd.pop()).ok() is .Some(f) {
+            let n = t.nodes[f.to_u64()]
+            if n.is_dir() && !n.is_deleted() && t.is_ancestor(s.root, f) {
+                s.root = f
+                zoom_map(mut s, -1.0, -1.0, 0.85)
+            } else { s.fwd = [] }
+        }
+        .Enter => if can_go(s) && s.selected.len() == 1 {
+            let i = first_of(s.selected)
+            let n = t.nodes[i.to_u64()]
+            if n.is_dir() && i != s.root && !n.is_deleted() {
+                go_to(mut s, i)
+                zoom_map(mut s, -1.0, -1.0, 0.85)
+            }
+        }
+        .Scroll(l, d) => {
+            let at = s.top[l.ix()].to_i64() + d
+            scroll_to(mut s, l, if at < 0 { 0 } else { at.to_u64() })
+        }
+        .ScrollTo(l, f) => scroll_to(mut s, l, (f.to_f64() * sat_sub(s.count(l), s.fits(l)).to_f64() + 0.5).to_u64())
+        .Split(x) => s.side = clamp32(x - EDGE - TILE_GAP / 2.0, 320.0, max32(s.w - 560.0, 320.0))
+        .Hover(i, ix, x, y) => {
+            s.hover = i
+            s.hover_ix = ix
+            s.hover_x = x
+            s.hover_y = y
+        }
+        .TreeRow(k, p) => if k < s.rows.len() {
+            let (i, lvl) = s.rows[k]
+            let x0 = 6.0 + lvl.to_f32() * 14.0
+            let dir = i == SYS_ROW || (t.nodes[i.to_u64()].is_dir() && t.nodes[i.to_u64()].child_count > 0)
+            if p.right { if i != SYS_ROW { open_entry(mut s, i, p) } }
+            else if dir && (i == SYS_ROW || p.twice || (p.x >= x0 - 2.0 && p.x < x0 + 18.0)) { toggle(mut s, i) }
+            else if i != SYS_ROW {
+                click(mut s, [r.0 for r in s.rows if r.0 != SYS_ROW], i, p)
+                // The tree's selection is the folder that Explore, Breakdown and Files cover.
+                if !p.ctrl && !p.shift {
+                    let scope = if t.nodes[i.to_u64()].is_dir() { i } else { t.nodes[i.to_u64()].parent }
+                    if scope != NONE { go_to(mut s, scope) }
+                }
+            }
+        }
+        .FileRow(k, p) => if k < s.results.len() { file_press(mut s, t, s.results[k], [i for i in s.results], p, .Entry(s.results[k])) }
+        .DupRow(k, p) => if k < s.dup_rows.len() && s.dup_rows[k].file != NONE {
+            let d = s.dup_rows[k]
+            let stays = s.kept[d.group] == d.file
+            if !(stays && p.x < s.main_x() + 40.0 && !p.right) { file_press(mut s, t, d.file, [r.file for r in s.dup_rows if r.file != NONE], p, if stays { .Entry(d.file) } else { .DupCopy(d.group, d.file) }) }
+        }
+        .ChangeRow(k, p) => if k < s.changes.len() && s.changes[k].node is .Some(i) { path_press(mut s, t, i, p) }
+        .PathRow(i, p) => path_press(mut s, t, i, p)
+        .Stage(p, x, y) => stage_press(mut s, t, p, x, y)
+        .Highlight(c) => s.highlight = if s.highlight is .Some(x) && x == c { .None } else { .Some(c) }
+        .Toggle(i) => toggle(mut s, i)
+        .Check(i) => flip(mut s.selected, i)
+        .Launch(i) => explorer("\"${t.path(i)}\"")
+        .Reveal(i) => explorer("/select,\"${t.path(if i == NONE { first_of(s.selected) } else { i })}\"")
+        .ShowInTree(i) => show_in_tree(mut s, t, i)
+        .Zoom(i) => {
+            go_to(mut s, if t.nodes[i.to_u64()].is_dir() { i } else { t.nodes[i.to_u64()].parent })
+            s.tab = .Explore
+            s.treemap = true
+            remember_view(s)
+        }
+        .Copy(i) => s.copy = .Some(t.path(i))
+        .Rename(i) => if s.from_snapshot { s.status = NO_DELETE } else {
+            let k = if i == NONE { first_of(s.selected) } else { i }
+            if k == 0 || protected(t, k) { s.status = "This item can't be renamed" } else { s.dialog = .Rename { node: k, name: t.nodes[k.to_u64()].name.clone() } }
+        }
+        .Trash(i) => ask_delete(mut s, t, i, false)
+        .Delete(i) => ask_delete(mut s, t, i, true)
+        .DeleteKey(permanent) => if s.has_tree && s.dialog is .None && !s.selected.is_empty() { ask_delete(mut s, t, NONE, permanent) }
+        .Column(k) => s.cols[k] = !s.cols[k]
+        .Expand(c) => if !s.bd_open.remove(c) { let _ = s.bd_open.insert(c) }
+        .Details => s.details = !s.details
+        .Filter(c, e) => {
+            // Only the clicked filter, so Files shows exactly what was clicked.
+            s.q_cat = c
+            s.q_ext = e
+            s.q_name = ""
+            s.q_min = ""
+            s.q_older = ""
+            s.tab = .Files
+            remember_view(s)
+        }
+        .Approve(e, c) => {
+            let ext = t.exts[e.to_u64()].clone()
+            s.cats.set(ext, c)
+            write_app_file("categories.txt", std.text.join([ "${x.0}\t${x.1.name()}" for x in s.cats.list ], "\n"))
+            s.ver += 1 // everything coloured or counted by category is out of date
+            s.status = ".$ext files now count as ${c.name()}"
+        }
+        .Name(x) => s.q_name = x
+        .Regex => s.q_regex = !s.q_regex
+        .Cat(c) => s.q_cat = c
+        .NoExt => s.q_ext = .None
+        .MinSize(x) => s.q_min = x
+        .Older(x) => s.q_older = x
+        .OnDisk => s.files_alloc = !s.files_alloc
+        .Sort(c) => {
+            s.sort_down = if s.sort == c { !s.sort_down } else { true }
+            s.sort = c
+            sort_results(mut s, t)
+        }
+        .DupMin(x) => s.dup_min = x
+        .Hunt => if !s.hunt.on {
+            match parse_size(s.dup_min) {
+                .Some(n) => {
+                    s.hunt_min = n
+                    s.hunt = Running { on: true, start: s.ms }
+                    live.hunt.reset()
+                    live.hunt.set_cancel(false)
+                    live.hunt_done.store(false, .Relaxed)
+                }
+                .None => s.status = "Size not understood: try 1MB or 250MB"
+            }
+        }
+        .StopHunt => live.hunt.set_cancel(true)
+        .NewHunt => {
+            s.dup_note = ""
+            s.dups = []
+            s.dup_keep = Map.new()
+            s.dup_ran = false
+        }
+        .Extras(g, apps) => select_extras(mut s, t, g, apps)
+        .TrashAll(permanent) => {
+            if s.selected.is_empty() { select_extras(mut s, t, .None, true) }
+            ask_delete(mut s, t, NONE, permanent)
+        }
+        .Keep(g, i) => {
+            s.dup_keep.insert(g, i)
+            let _ = s.selected.remove(i)
+            s.ver += 1
+        }
+        .CleanOn(k) => s.clean_on[k] = !s.clean_on[k]
+        .CleanOpen(k) => s.clean_open[k] = !s.clean_open[k]
+        .Clean => if s.from_snapshot { s.status = NO_DELETE } else {
+            let items: Vec<u32> = []
+            for k in 0..s.clean.len() { if s.clean_on[k] { for i in s.clean[k] { items.push(i) } } }
+            s.top[List.Confirm.ix()] = 0
+            if items.len() > 0 { s.dialog = .Confirm { permanent: false, items, risky: 0 } } // these groups hold only caches and temp files
+        }
+        .EmptyBin => s.dialog = .EmptyBin { root: drive_of(t.name(0).to_owned()) }
+        .DismissDone => {
+            s.last_delete = .None
+            s.bin_freed = .None
+        }
+        .NewName(x) => if s.dialog is .Rename { node, name: _ } { s.dialog = .Rename { node, name: x } }
+        .No => s.dialog = .None
+        .Yes => match std.mem.replace(mut s.dialog, .None) {
+            .Confirm { permanent, items, risky: _ } => start_delete(mut s, t, items, permanent, live)
+            .Rename { node, name } => rename_entry(mut s, t, node, name)
+            .EmptyBin { root } => {
+                s.emptying = true
+                s.bin_freed = .None
+                let _ = live.jobs.send(.EmptyBin(root))
+            }
+            .None => {}
+        }
+    }
+    if s.quit { cmds.quit() }
+    sync(mut s, t)
+}
+
+pub fn first_of(set: Set<u32>) -> u32 {
+    let k = NONE
+    for i in set.items_view() { if i < k { k = i } }
+    k
+}
+fn drive_of(path: str) -> str { if path.len() >= 2 && path.byte(1) == ':' { "${path[0..2]}\\" } else { path.clone() } }
+
+fn browse(mut s: App, type_instead: bool) needs { Win, ui.desktop.Host } {
+    match pick_file(mut s, "Choose a folder or drive to scan", true, if s.path_state == 1 { s.path } else { "" }) {
+        .Some(p) => {
+            s.path = p
+            s.path_edit = false
+            s.path_before = ""
+        }
+        .None => s.path_edit = type_instead // cancelling the picker switches to typing
+    }
+    check_path(mut s)
+}
+
+fn toggle(mut s: App, i: u32) {
+    flip(mut s.expanded, i)
+    s.exp += 1
+}
+fn open_entry(mut s: App, i: u32, p: Press) {
+    s.menu = .Entry(i)
+    s.menu_x = p.x
+    s.menu_y = p.y
+}
+
+/// A press on a row of Files or Duplicates: the tick box, the row, a double-click (shows it in Explorer) or the menu.
+fn file_press(mut s: App, t: Tree, i: u32, order: Vec<u32>, p: Press, menu: Menu) needs { Win } {
+    if p.right {
+        open_entry(mut s, i, p)
+        s.menu = menu
+    } else if p.x < s.main_x() + 30.0 { flip(mut s.selected, i) }
+    else if p.twice { explorer("/select,\"${t.path(i)}\"") }
+    else {
+        click(mut s, order, i, p)
+        show_in_tree(mut s, t, i)
+    }
+}
+/// A press on a path in Breakdown, Clean up or Changes.
+fn path_press(mut s: App, t: Tree, i: u32, p: Press) {
+    if p.right { open_entry(mut s, i, p) } else {
+        click(mut s, [], i, Press { x: p.x, y: p.y, right: false, twice: false, ctrl: p.ctrl, shift: false })
+        show_in_tree(mut s, t, i)
+    }
+}
+
+/// The map's scale and centre: planets are placed at ((x - cx) * k, (y - cy) * k) from the middle of the stage.
+pub fn map_fit(planets: Vec<Planet>, w: f32, h: f32) -> (f64, f64, f64) {
+    if planets.is_empty() { return (1.0, 0.0, 0.0) }
+    let (x0, y0, x1, y1) = (planets[0].x, planets[0].y, planets[0].x, planets[0].y)
+    for p in planets {
+        x0 = std.num.min<f64>(x0, p.x - p.r)
+        y0 = std.num.min<f64>(y0, p.y - p.r)
+        x1 = std.num.max<f64>(x1, p.x + p.r)
+        y1 = std.num.max<f64>(y1, p.y + p.r)
+    }
+    // A clear margin of 28: planets never touch the edge.
+    (std.num.min<f64>((w - 56.0).to_f64() / (x1 - x0), (h - 56.0).to_f64() / (y1 - y0)), (x0 + x1) / 2.0, (y0 + y1) / 2.0)
+}
+/// The planet or tile at (x, y) in the stage, as an index, or NO_IX.
+pub fn App.stage_at(s: App, x: f32, y: f32) -> u64 {
+    if s.treemap {
+        for k in 0..s.tiles.len() { if s.tiles[s.tiles.len() - 1 - k].rect.has(x, y) { return s.tiles.len() - 1 - k } } // deepest last
+        return NO_IX
+    }
+    let (w, h) = s.stage(0)
+    let (k, cx, cy) = map_fit(s.planets, w, h)
+    for i in 0..s.planets.len() {
+        let p = s.planets[i]
+        let dx = (x - w / 2.0).to_f64() - (p.x - cx) * k
+        let dy = (y - h / 2.0).to_f64() - (p.y - cy) * k
+        if dx * dx + dy * dy <= p.r * p.r * k * k { return i }
+    }
+    NO_IX
+}
+/// The entry a hit stands for: NONE for the belt, merged tiles and empty space.
+pub fn App.stage_id(s: App, ix: u64) -> u32 {
+    if ix == NO_IX { NONE } else if s.treemap { if s.tiles[ix].rest > 0 { NONE } else { s.tiles[ix].id } } else { s.planets[ix].id }
+}
+
+fn stage_press(mut s: App, t: Tree, p: Press, x: f32, y: f32) {
+    let ix = s.stage_at(x, y)
+    let id = s.stage_id(ix)
+    if p.right {
+        if id != NONE { open_entry(mut s, id, p) }
+        return
+    }
+    if ix == NO_IX { return }
+    if id != NONE {
+        click(mut s, [], id, Press { x: p.x, y: p.y, right: false, twice: false, ctrl: p.ctrl, shift: false })
+        show_in_tree(mut s, t, id)
+    }
+    if !p.twice { return }
+    if s.treemap {
+        let tile = s.tiles[ix]
+        let to = if tile.rest > 0 { tile.id } else { tile.chain_end }
+        // Only a real move animates: a file or this folder's own "smaller items" keeps the view.
+        if t.nodes[to.to_u64()].is_dir() && to != s.root {
+            go_to(mut s, to)
+            s.zoom = Zoom { start: s.ms, from: tile.rect }
+        }
+    } else if id != NONE && t.nodes[id.to_u64()].is_dir() {
+        let (w, h) = s.stage(0)
+        let (k, cx, cy) = map_fit(s.planets, w, h)
+        let q = s.planets[ix]
+        go_to(mut s, id)
+        zoom_map(mut s, w / 2.0 + ((q.x - cx) * k).to_f32(), h / 2.0 + ((q.y - cy) * k).to_f32(), clamp32((q.r * k).to_f32() / ((min32(w, h) - 56.0) / 2.0), 0.05, 1.0))
+    }
+}
+
+/// Moves one item of a list; those between close up.
+pub fn shift<T>(mut v: Vec<T>, from: u64, to: u64) {
+    let i = from
+    while i != to {
+        let j = if i < to { i + 1 } else { i - 1 }
+        v.swap(i, j)
+        i = j
+    }
+}
+
+/// A click on a drive shows it in the ring and readies it for Scan; a second click soon after scans it. Timed here,
+/// as the drag handler that takes the press is not told about double-clicks.
+fn pick_drive(mut s: App, live: Live, root: str) needs { Win } {
+    if s.scan.on { return }
+    let again = s.picked == root && s.ms - s.picked_at < 500
+    s.path = root.clone()
+    s.path_state = 1
+    s.picked = root.clone()
+    s.picked_at = s.ms
+    if again { start_scan(mut s, live) }
+}
+/// The drive the ring shows: the one the location is on, else the system drive, else the first.
+pub fn chosen(path: str, drives: Vec<Drive>) -> u64 {
+    let p = std.text.upper(path.trim())
+    for k in 0..drives.len() { if p.starts_with(std.text.upper(drives[k].letter())) { return k } }
+    for k in 0..drives.len() { if drives[k].kind is .System { return k } }
+    0
+}
+
+/// Drag to reorder a home card within its section. A press that barely moves is a click: it picks a drive, or scans a folder.
+fn drag_card(mut s: App, live: Live, sec: u8, k: u64, kind: ui.DragKind, dx: f32, dy: f32, over: u64) needs { Win, std.sys.Fs } {
+    let moved = s.drag is .Some(_) || dx * dx + dy * dy > 36.0
+    match kind {
+        .Start => s.drag = .None
+        .Move => if moved {
+            s.drag = .Some((sec, k))
+            s.drag_x = dx
+            s.drag_y = dy
+            s.drop = over
+        }
+        .Cancel => s.drag = .None
+        .End => {
+            s.drag = .None
+            let .Some(h) = std.mem.replace(mut s.home, .None) else { return }
+            let n = if sec == 0 { h.drives.len() } else { h.quick.len() }
+            let scan: Option<str> = .None
+            let pick: Option<str> = .None
+            if k < n && !moved {
+                if sec == 1 { scan = .Some(h.quick[k].path.clone()) } else if h.drives[k].space is .Some(_) { pick = .Some(h.drives[k].root.clone()) }
+            } else if k < n && over < n && over != k {
+                if sec == 0 {
+                    shift(mut h.drives, k, over)
+                    write_app_file("drive-order.txt", std.text.join([d.root.clone() for d in h.drives], "\n"))
+                } else {
+                    shift(mut h.quick, k, over)
+                    write_app_file("quick-order.txt", std.text.join([q.path.clone() for q in h.quick], "\n"))
+                }
+            }
+            s.home = .Some(h)
+            if scan is .Some(p) {
+                s.path = p
+                start_scan(mut s, live)
+            }
+            if pick is .Some(p) { pick_drive(mut s, live, p) }
+        }
+    }
+}
+
+// ---------- results from the workers ----------
+
+pub fn arrive(mut s: App, t: Tree, live: Live, move d: Done) needs { Win, std.sys.Fs, std.sys.Clock } {
+    match d {
+        .Scanned { id, tree } => {
+            s.slots[id % 4] = false
+            if !s.scan.on || id != s.scan_id { return } // cancelled: partial, never used
+            s.scan.on = false
+            // Recent scans keep size and time, for "Downloads · 48 GB · 3 days ago" on the home screen.
+            let root = tree.name(0).to_owned()
+            remember("recent.txt", "$root\t${tree.nodes[0].size}\t${now()}")
+            set_home_hidden(root, false)
+            live.hunt.set_cancel(true)
+            s.edits.push(.New { tree, snapshot: false })
+            refresh_home(mut s, live) // free space may have changed, and a finished scan joins quick access
+        }
+        .ScanFailed { id, why } => {
+            s.slots[id % 4] = false
+            if !s.scan.on || id != s.scan_id { return }
+            s.scan.on = false
+            s.status = "Scan failed: $why"
+            refresh_home(mut s, live)
+        }
+        .Home(h) => {
+            s.home_busy = false
+            s.home = .Some(h)
+        }
+        .Deleted { permanent, tree_id, out } => {
+            s.del.on = false
+            s.edits.push(.Remove { permanent, tree_id, out })
+        }
+        .Emptied { freed, why } => {
+            s.emptying = false
+            if why == "" {
+                s.bin_freed = .Some(freed)
+                s.status = "Recycle Bin emptied: ${fmt_size(freed)} freed"
+                refresh_home(mut s, live)
+            } else { s.status = why }
+        }
+    }
+    let _ = t
+}
+
+/// Applies one change to the tree. Nothing else may be reading it.
+pub fn edit(mut s: App, mut t: Tree, move c: TreeChange) {
+    match c {
+        .Drop => if !s.has_tree { t = Tree.new("", 0) }
+        .New { tree, snapshot } => {
+            t = tree
+            s.has_tree = true
+            s.gen += 1
+            s.path = t.name(0).to_owned()
+            s.path_state = 1
+            s.path_edit = false
+            s.status = "" // scan time and backend are in Breakdown's Scan details
+            s.expanded = Set.new()
+            let _ = s.expanded.insert(0)
+            s.selected = Set.new()
+            s.root = 0
+            s.fwd = [] // folder numbers from the old scan mean other folders in this one
+            s.top = [0, 0, 0, 0, 0]
+            s.diff = .None
+            s.changes = []
+            s.dups = []
+            s.dup_keep = Map.new()
+            s.dup_ran = false
+            s.dup_note = ""
+            s.results = []
+            s.q_key = ""
+            s.q_ext = .None // an index into the old tree's extensions
+            s.last_delete = .None
+            // An open dialog, menu and the Shift-click start hold positions in the old list: they would hit other files.
+            s.dialog = .None
+            s.menu = .None
+            s.anchor = NONE
+            s.hover = NONE
+            s.hunt.on = false
+            s.from_snapshot = snapshot
+        }
+        .Remove { permanent, tree_id, out } => {
+            // A new scan replaced the tree meanwhile: its numbers no longer match, and it already reflects the disk.
+            if !s.has_tree || tree_id.0 != t.scanned_at || tree_id.1 != t.nodes.len() { return }
+            let done: u64 = 0
+            let freed: u64 = 0
+            let fails: Vec<str> = []
+            for (i, why) in out {
+                if why != "" {
+                    fails.push(why.clone())
+                    continue
+                }
+                freed += t.nodes[i.to_u64()].size
+                t.remove(i)
+                done += 1
+            }
+            s.gen += 1
+            s.selected = Set.new()
+            s.status = if permanent { "Deleted $done item(s), ${fmt_size(freed)} freed" } else { "Recycled $done item(s), ${fmt_size(freed)} moved to the Recycle Bin" }
+            if fails.len() > 0 { s.status = "${s.status} · ${fails.len()} failed: ${fails[0]}" }
+            s.last_delete = .Some((permanent, done, freed, fails.len()))
+        }
+        .Rename { node, name } => {
+            t.rename(node, name)
+            s.gen += 1
+        }
+    }
+}

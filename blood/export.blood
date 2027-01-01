@@ -1,0 +1,245 @@
+/// Reports in text, JSON, CSV and self-contained HTML.
+namespace spacehunter
+
+@derive(Copy, Eq, cli.Value) pub enum Format { Text, Json, Csv, Html }
+
+pub fn Format.from_ext(path: str) -> Option<Format> {
+    match ext_of(path) ?? "" {
+        "json" => .Some(.Json)
+        "csv" => .Some(.Csv)
+        "html" | "htm" => .Some(.Html)
+        "txt" => .Some(.Text)
+        _ => .None
+    }
+}
+
+@derive(std.Json) pub struct Row { pub name: str, pub count: u64, pub bytes: u64 }
+@derive(std.Json) pub struct FileRow { pub path: str, pub size: u64, pub allocated: u64, pub modified: str }
+@derive(std.Json) pub struct DupRow { pub size: u64, pub wasted: u64, pub files: Vec<str> }
+@derive(std.Json) pub struct ChangeRow { pub path: str, pub status: str, pub old: u64, pub new: u64, pub delta: i64 }
+@derive(std.Json) pub struct JNode {
+    pub name: str
+    pub size: u64
+    pub allocated: u64
+    pub files: u64
+    pub folders: u64
+    pub modified: str
+    @std.Json(omit_empty: true) pub children: Vec<JNode>
+}
+@derive(std.Json) pub struct Report {
+    pub root: str
+    pub scanned_at: str
+    pub scan_ms: u64
+    pub backend: str
+    pub errors: u64
+    pub size_mode: str
+    pub total_size: u64
+    pub total_allocated: u64
+    pub wasted: u64
+    pub files: u64
+    pub folders: u64
+    pub max_depth: u32
+    pub categories: Vec<Row>
+    pub extensions: Vec<Row>
+    pub age: Vec<Row>
+    pub owners: Vec<Row>
+    pub top_files: Vec<FileRow>
+    pub top_folders: Vec<FileRow>
+    @std.Json(omit_empty: true) pub changes: Option<Vec<ChangeRow>>
+    @std.Json(omit_empty: true) pub duplicates: Option<Vec<DupRow>>
+    @std.Json(omit_empty: true) pub search: Option<Vec<FileRow>>
+    pub tree: JNode
+}
+
+pub struct Extras {
+    pub diff: Option<Diff>
+    pub dupes: Option<Vec<DupGroup>>
+    pub search: Option<Vec<u32>>
+    pub top: u64
+    pub depth: u32
+}
+
+fn file_row(t: Tree, i: u32) -> FileRow needs { std.sys.Clock } {
+    let n = t.nodes[i.to_u64()]
+    FileRow { path: t.path(i), size: n.size, allocated: n.alloc, modified: fmt_time(n.mtime) }
+}
+
+fn jnode(t: Tree, i: u32, m: SizeMode, depth: u32) -> JNode needs { std.sys.Clock } {
+    let children: Vec<JNode> = []
+    if depth > 0 { for c in t.children_sorted(i, m) { children.push(jnode(t, c, m, depth - 1)) } }
+    let n = t.nodes[i.to_u64()]
+    JNode { name: n.name.clone(), size: n.size, allocated: n.alloc, files: n.files, folders: n.dirs, modified: fmt_time(n.mtime), children }
+}
+
+fn row(name: str, s: Sum) -> Row { Row { name: name.clone(), count: s.count, bytes: s.bytes } }
+
+pub fn report(t: Tree, s: Stats, m: SizeMode, ex: Extras) -> Report needs { std.sys.Clock } {
+    let age: Vec<Row> = []
+    for k in 0..6 { age.push(row(AGE_NAMES[k], s.age[k])) }
+    age.push(row("unknown", s.age[6]))
+    let extensions: Vec<Row> = []
+    for (e, x) in s.exts {
+        if extensions.len() == std.num.max(ex.top, 50) { break }
+        extensions.push(row(if e == 0 { "(none)" } else { t.exts[e.to_u64()] }, x))
+    }
+    let top_files: Vec<FileRow> = []
+    for i in s.top_files { if top_files.len() < ex.top { top_files.push(file_row(t, i)) } }
+    let top_folders: Vec<FileRow> = []
+    for (i, b) in s.top_dirs { if top_folders.len() < ex.top { top_folders.push(FileRow { size: b, ..file_row(t, i) }) } }
+    let changes: Option<Vec<ChangeRow>> = match ex.diff {
+        .Some(d) => .Some(d.changes(t, m, ex.top).map { c => ChangeRow { path: c.path.clone(), status: c.status(), old: c.old, new: c.new, delta: c.delta() } })
+        .None => .None
+    }
+    let duplicates: Option<Vec<DupRow>> = .None
+    if ex.dupes is .Some(groups) {
+        let out: Vec<DupRow> = []
+        for g in groups { if out.len() < ex.top { out.push(DupRow { size: g.size, wasted: g.size * (g.files.len() - 1), files: g.files.map { i => t.path(i) } }) } }
+        duplicates = .Some(out)
+    }
+    let search: Option<Vec<FileRow>> = .None
+    if ex.search is .Some(hits) {
+        let out: Vec<FileRow> = []
+        for i in hits { out.push(file_row(t, i)) }
+        search = .Some(out)
+    }
+    let r = t.nodes[0]
+    Report {
+        root: r.name.clone(), scanned_at: fmt_time(t.scanned_at), scan_ms: t.scan_ms, backend: t.backend.clone(), errors: t.errors
+        size_mode: if m == .Logical { "Logical" } else { "Allocated" }
+        total_size: r.size, total_allocated: r.alloc, wasted: r.wasted(), files: r.files, folders: r.dirs, max_depth: r.depth
+        categories: s.categories.map { x => row(x.0.name(), x.1) }
+        extensions, age
+        owners: s.owners.map { x => row("${x.0}", x.1) }
+        top_files, top_folders, changes, duplicates, search
+        tree: jnode(t, 0, m, ex.depth)
+    }
+}
+
+pub fn render(f: Format, t: Tree, r: Report, csv_depth: u32) -> std.bytes.Bytes needs { std.sys.Clock } {
+    let o = std.bytes.Bytes.new()
+    match f {
+        .Json => o.push_str(std.json.encode_pretty(r))
+        .Text => text(r, mut o)
+        .Html => html(r, mut o)
+        .Csv => csv(t, csv_depth, mut o)
+    }
+    o
+}
+
+fn padl(s: str, n: u64) -> str { "${" ".repeat(sat_sub(n, s.len()))}$s" }
+fn padr(s: str, n: u64) -> str { "$s${" ".repeat(sat_sub(n, s.len()))}" }
+
+fn text_table(mut o: std.bytes.Bytes, title: str, rows: Vec<Row>, limit: u64) {
+    o.push_str("$title\n")
+    for k in 0..std.num.min(rows.len(), limit) { o.push_str("  ${padl(fmt_size(rows[k].bytes), 10)}  ${padl("${rows[k].count}", 9)} files  ${rows[k].name}\n") }
+    o.push_str("\n")
+}
+
+fn text_files(mut o: std.bytes.Bytes, title: str, rows: Vec<FileRow>) {
+    o.push_str("$title\n")
+    for x in rows { o.push_str("  ${padl(fmt_size(x.size), 10)}  ${x.modified}  ${x.path}\n") }
+    o.push_str("\n")
+}
+
+fn text(r: Report, mut o: std.bytes.Bytes) {
+    o.push_str("SpaceHunter report: ${r.root}\n")
+    o.push_str("Scanned ${r.scanned_at} in ${r.scan_ms} ms (${r.backend}), ${r.errors} unreadable\n")
+    o.push_str("Size ${fmt_size(r.total_size)}  |  On disk ${fmt_size(r.total_allocated)}  |  Slack ${fmt_size(r.wasted)}  |  ${r.files} files, ${r.folders} folders, depth ${r.max_depth}\n\n")
+    text_table(mut o, "Categories", r.categories, U64_MAX)
+    text_table(mut o, "File age (modified)", r.age, U64_MAX)
+    text_table(mut o, "Top extensions", r.extensions, 15)
+    if !r.owners.is_empty() { text_table(mut o, "Owners (uid)", r.owners, U64_MAX) }
+    text_files(mut o, "Largest files", r.top_files)
+    text_files(mut o, "Folders with the most direct content", r.top_folders)
+    if r.search is .Some(s) { text_files(mut o, "Search results (${s.len()})", s) }
+    if r.changes is .Some(c) {
+        o.push_str("Changes since snapshot\n")
+        for x in c { o.push_str("  ${padl(fmt_delta(x.delta), 11)}  ${padr(x.status, 8)} ${x.path}\n") }
+        o.push_str("\n")
+    }
+    if r.duplicates is .Some(d) {
+        let wasted: u64 = 0
+        for g in d { wasted += g.wasted }
+        o.push_str("Duplicate groups (wasted ${fmt_size(wasted)})\n")
+        for g in d {
+            o.push_str("  ${g.files.len()} x ${fmt_size(g.size)} (wasted ${fmt_size(g.wasted)})\n")
+            for p in g.files { o.push_str("      $p\n") }
+        }
+    }
+}
+
+pub fn csv_field(s: str) -> str {
+    if s.contains(",") || s.contains("\"") || s.contains("\n") || s.contains("\r") { "\"${s.replace("\"", "\"\"")}\"" } else { s.clone() }
+}
+
+struct CsvJob { node: u32, depth: u32, path: str }
+
+/// Every entry down to `max_depth`, depth first.
+fn csv(t: Tree, max_depth: u32, mut o: std.bytes.Bytes) needs { std.sys.Clock } {
+    o.push_str("path,type,size,allocated,wasted,files,folders,modified,accessed,created\n")
+    let stack: Vec<CsvJob> = [CsvJob { node: 0, depth: 0, path: t.nodes[0].name.clone() }]
+    while (try stack.pop()).ok() is .Some(j) {
+        let n = t.nodes[j.node.to_u64()]
+        let kind = if n.is_dir() { "dir" } else { "file" }
+        o.push_str("${csv_field(j.path)},$kind,${n.size},${n.alloc},${n.wasted()},${n.files},${n.dirs},${fmt_time(n.mtime)},${fmt_time(n.atime)},${fmt_time(n.ctime)}\n")
+        if j.depth >= max_depth { continue }
+        let kids = t.children_sorted(j.node, .Logical)
+        let k = kids.len()
+        while k > 0 {
+            k -= 1
+            stack.push(CsvJob { node: kids[k], depth: j.depth + 1, path: join(j.path, t.nodes[kids[k].to_u64()].name) })
+        }
+    }
+}
+
+fn esc(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;") }
+
+fn html_bars(mut h: std.bytes.Bytes, title: str, rows: Vec<Row>) {
+    let max: u64 = 1
+    for x in rows { max = std.num.max(max, x.bytes) }
+    h.push_str("<h2>${esc(title)}</h2><table><tr><th>Name</th><th>Files</th><th>Size</th><th></th></tr>")
+    for x in rows {
+        let pct = std.text.fmt_f64_fixed_ties_even(x.bytes.to_f64() * 100.0 / max.to_f64(), 1)
+        h.push_str("<tr><td>${esc(x.name)}</td><td class=n>${x.count}</td><td class=n>${fmt_size(x.bytes)}</td><td class=b><div style=\"width:$pct%\"></div></td></tr>")
+    }
+    h.push_str("</table>")
+}
+
+fn html_files(mut h: std.bytes.Bytes, title: str, rows: Vec<FileRow>) {
+    h.push_str("<h2>${esc(title)}</h2><table><tr><th>Size</th><th>Modified</th><th>Path</th></tr>")
+    for x in rows { h.push_str("<tr><td class=n>${fmt_size(x.size)}</td><td>${x.modified}</td><td>${esc(x.path)}</td></tr>") }
+    h.push_str("</table>")
+}
+
+const CSS: str = "body{font:14px system-ui,sans-serif;margin:24px;background:#111418;color:#e4e6ea}h1{font-size:22px}h2{font-size:16px;margin-top:28px}table{border-collapse:collapse;width:100%}td,th{padding:3px 8px;border-bottom:1px solid #2a2f36;text-align:left}.n{text-align:right;white-space:nowrap}.b{width:30%}.b div{height:10px;background:#4c8dde;border-radius:2px}.cards{display:flex;gap:12px;flex-wrap:wrap}.card{background:#1b2027;padding:10px 14px;border-radius:6px}.card b{display:block;font-size:18px}.up{color:#e06c6c}.down{color:#6cc28a}"
+
+fn html(r: Report, mut h: std.bytes.Bytes) {
+    h.push_str("<!DOCTYPE html><html><head><meta charset=utf-8><title>SpaceHunter: ${esc(r.root)}</title><style>")
+    h.push_str(CSS)
+    h.push_str("</style></head><body>")
+    h.push_str("<h1>${esc(r.root)}</h1><p>Scanned ${r.scanned_at} in ${r.scan_ms} ms via ${esc(r.backend)}. ${r.errors} unreadable folders.</p><div class=cards>")
+    let cards: Vec<(str, str)> = [("Size", fmt_size(r.total_size)), ("On disk", fmt_size(r.total_allocated)), ("Slack", fmt_size(r.wasted)), ("Files", "${r.files}"), ("Folders", "${r.folders}"), ("Max depth", "${r.max_depth}")]
+    for (k, v) in cards { h.push_str("<div class=card>$k<b>$v</b></div>") }
+    h.push_str("</div>")
+    html_bars(mut h, "Top-level contents", r.tree.children.map { c => Row { name: c.name.clone(), count: c.files, bytes: c.size } })
+    html_bars(mut h, "Categories", r.categories)
+    html_bars(mut h, "File age (modified)", r.age)
+    html_bars(mut h, "Extensions", r.extensions)
+    if !r.owners.is_empty() { html_bars(mut h, "Owners (uid)", r.owners) }
+    html_files(mut h, "Largest files", r.top_files)
+    html_files(mut h, "Folders with the most direct content", r.top_folders)
+    if r.search is .Some(s) { html_files(mut h, "Search results", s) }
+    if r.changes is .Some(c) {
+        h.push_str("<h2>Changes since snapshot</h2><table><tr><th>Change</th><th>Status</th><th>Path</th></tr>")
+        for x in c { h.push_str("<tr><td class=\"n ${if x.delta > 0 { "up" } else { "down" }}\">${fmt_delta(x.delta)}</td><td>${x.status}</td><td>${esc(x.path)}</td></tr>") }
+        h.push_str("</table>")
+    }
+    if r.duplicates is .Some(d) {
+        h.push_str("<h2>Duplicates</h2><table><tr><th>Copies</th><th>Size</th><th>Wasted</th><th>Files</th></tr>")
+        for g in d {
+            h.push_str("<tr><td class=n>${g.files.len()}</td><td class=n>${fmt_size(g.size)}</td><td class=n>${fmt_size(g.wasted)}</td><td>${std.text.join(g.files.map({ p => esc(p) }), "<br>")}</td></tr>")
+        }
+        h.push_str("</table>")
+    }
+    h.push_str("</body></html>")
+}

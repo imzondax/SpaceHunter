@@ -1,0 +1,302 @@
+/// What the window knows and what can happen in it. Every control sends a Msg; handle (handle.blood) applies it.
+namespace spacehunter
+
+@derive(Copy, Eq) pub enum Tab { Explore, Breakdown, Files, Duplicates, Cleanup, Changes }
+pub const TABS: [(Tab, str); 6] = [(.Explore, "Explore"), (.Breakdown, "Breakdown"), (.Files, "Files"), (.Duplicates, "Duplicates"), (.Cleanup, "Clean up"), (.Changes, "Changes")]
+pub fn Tab.name(t: Tab) -> str {
+    for x in TABS { if x.0 == t { return x.1.clone() } }
+    "Explore"
+}
+
+@derive(Copy, Eq) pub enum SortCol { Name, Size, Alloc, Modified }
+
+/// The popup that is open. At most one.
+@derive(Copy, Eq) pub enum Menu { None, File, Filters, Settings, Columns, FilesCategory, SnapDate, Entry(u32), DriveCard(u64), QuickCard(u64), DupCopy(u64, u32) }
+
+/// A list that scrolls by whole rows.
+@derive(Copy, Eq) pub enum List { Tree, Files, Dups, Changes, Confirm }
+fn List.ix(l: List) -> u64 { match l { .Tree => 0, .Files => 1, .Dups => 2, .Changes => 3, .Confirm => 4 } }
+
+@derive(Copy, Eq) pub enum Setting { Playful, HideNames, AutoSnap, HiddenFiles, UseMft }
+
+/// A press on a list row, a map planet or a treemap tile; x and y are window coordinates.
+@derive(Copy) pub struct Press { pub x: f32, pub y: f32, pub right: bool, pub twice: bool, pub ctrl: bool, pub shift: bool }
+
+pub enum Msg {
+    Tick
+    Resized(f32, f32, bool)
+    CloseAsked
+    // Top bar
+    Home, Path(str), PathEdit, PathEnter, PathLeave, Browse, Include(str), Exclude(str), Mode(SizeMode), Scan, CancelScan
+    OpenMenu(Menu, f32, f32), CloseMenu, Set(Setting), SnapKeep(str), Restart
+    OpenSnapshot, SaveSnapshot, CompareSnapshot, Export(Format)
+    // Home screen
+    ScanPath(str), PickDrive(str), OpenPath(str), HidePath(str), DismissTip, Drag(u8, u64, ui.DragKind, f32, f32, u64)
+    // Navigation
+    Show(Tab), Treemap(bool), Root(u32), Up, Back, Forward, Enter
+    Scroll(List, i64), ScrollTo(List, f32), Split(f32)
+    /// The entry under the pointer, its index among the tiles or planets (NO_IX in a list), and where the pointer is.
+    Hover(u32, u64, f32, f32)
+    TreeRow(u64, Press), FileRow(u64, Press), DupRow(u64, Press), ChangeRow(u64, Press)
+    /// A press on the map or the treemap, at (x, y) inside it.
+    Stage(Press, f32, f32), PathRow(u32, Press), Highlight(Category)
+    // Entries; NONE acts on the selection
+    Toggle(u32), Check(u32), Launch(u32), Reveal(u32), ShowInTree(u32), Zoom(u32), Copy(u32), Rename(u32), Trash(u32), Delete(u32), DeleteKey(bool), Column(u64)
+    // Breakdown
+    Expand(Category), Details, Filter(Option<Category>, Option<u32>), Approve(u32, Category)
+    // Files
+    Name(str), Regex, Cat(Option<Category>), NoExt, MinSize(str), Older(str), OnDisk, Sort(SortCol)
+    // Duplicates
+    DupMin(str), Hunt, StopHunt, NewHunt, Extras(Option<u64>, bool), TrashAll(bool), Keep(u64, u32)
+    // Clean up
+    CleanOn(u64), CleanOpen(u64), Clean, EmptyBin, DismissDone
+    // Changes
+    PickSnap(u64), CompareFile(str)
+    // Dialogs
+    NewName(str), Yes, No
+}
+
+/// One open question over the dimmed window.
+pub enum Dialog {
+    None
+    /// `risky`: how many items lie in program, game or system folders (counted once, when the dialog opens).
+    Confirm { permanent: bool, items: Vec<u32>, risky: u64 }
+    Rename { node: u32, name: str }
+    EmptyBin { root: str }
+}
+
+/// Something that grows while a worker runs, and when it began.
+@derive(Copy) pub struct Running { pub on: bool = false, pub start: i64 = 0 }
+
+/// Map planets: (entry or NONE for the asteroid belt, x, y, radius).
+@derive(Copy) pub struct Planet { pub id: u32, pub x: f64, pub y: f64, pub r: f64 }
+
+/// A row of the Duplicates list: a group header (file NONE) or one copy.
+@derive(Copy) pub struct DupLine { pub group: u64, pub file: u32 }
+
+/// Opening animation of the map or the treemap: when it began, and the rectangle the new view grows out of.
+@derive(Copy) pub struct Zoom { pub start: i64 = 0, pub from: Box4 = Box4 { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+
+pub struct App {
+    pub path: str = ""
+    pub include: str = ""
+    pub exclude: str = ""
+    pub mode: SizeMode = .Logical
+    pub use_mft: bool = true
+    pub show_hidden: bool = true
+    pub cats: UserCats = UserCats { list: [] }
+    /// A scan is on screen. Bumped on every start and cancel, so a cancelled scan's result is ignored.
+    pub scan: Running = Running {}
+    pub scan_id: u64 = 0
+    /// Progress slots (Live.scans) still used by a scan that is running or winding down.
+    pub slots: [bool; 4] = [false, false, false, false]
+    pub has_tree: bool = false
+    /// Bumped on every tree change; caches compare against it.
+    pub gen: u64 = 0
+    pub w: f32 = 1400.0
+    pub h: f32 = 860.0
+    pub focused: bool = true
+    pub menu: Menu = .None
+    pub menu_x: f32 = 0.0
+    pub menu_y: f32 = 0.0
+    pub dialog: Dialog = .None
+    pub status: str = ""
+    pub logo: ui.ImageId = ui.ImageId.none()
+
+    // Tree panel
+    pub side: f32 = 0.0
+    pub expanded: Set<u32> = Set.new()
+    /// (entry or SYS_ROW, level)
+    pub rows: Vec<(u32, u32)> = []
+    pub rows_key: str = ""
+    /// ver is bumped when a category changes or another copy is kept, exp when folders open or close: caches compare against them.
+    pub ver: u64 = 0
+    pub exp: u64 = 0
+    /// The System files group: how many and how big.
+    pub sys: Sum = Sum {}
+    pub cols: [bool; 3] = [false, false, false]
+    /// First row shown, per List.
+    pub top: [u64; 5] = [0, 0, 0, 0, 0]
+    pub selected: Set<u32> = Set.new()
+    /// Row a Shift+click range starts from: the last plain or Ctrl click.
+    pub anchor: u32 = 0xFFFF_FFFF
+    pub hover: u32 = 0xFFFF_FFFF
+    pub hover_ix: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    pub hover_x: f32 = 0.0
+    pub hover_y: f32 = 0.0
+
+    // Explore
+    pub tab: Tab = .Explore
+    pub treemap: bool = false
+    /// Current folder: the scope of Explore, Breakdown and Files, and the breadcrumb in the top bar.
+    pub root: u32 = 0
+    /// Folders left with Back, newest last, for Forward; any other move clears them.
+    pub fwd: Vec<u32> = []
+    pub planets: Vec<Planet> = []
+    pub belt: Sum = Sum {}
+    pub tiles: Vec<Tile> = []
+    pub legend: Vec<Category> = []
+    /// Treemap: the category picked in the legend; other tiles dim.
+    pub highlight: Option<Category> = .None
+    pub view_key: str = ""
+    pub zoom: Zoom = Zoom {}
+
+    // Breakdown
+    pub stats: Option<Stats> = .None
+    pub stats_key: str = ""
+    pub bd_open: Set<Category> = Set.new()
+    pub details: bool = false
+
+    // Files
+    pub q_name: str = ""
+    pub q_regex: bool = false
+    pub q_cat: Option<Category> = .None
+    pub q_ext: Option<u32> = .None
+    pub q_min: str = ""
+    pub q_older: str = ""
+    pub q_key: str = ""
+    pub q_err: str = ""
+    pub results: Vec<u32> = []
+    pub results_size: u64 = 0
+    pub files_alloc: bool = false
+    pub sort: SortCol = .Size
+    pub sort_down: bool = true
+
+    // Duplicates
+    pub hunt: Running = Running {}
+    pub hunt_min: u64 = 0
+    pub dup_min: str = "1MB"
+    pub dups: Vec<DupGroup> = []
+    pub dup_ran: bool = false
+    /// The copy the user chose to keep, per group.
+    pub dup_keep: Map<u64, u32> = Map.new()
+    /// The copy that stays in each group.
+    pub kept: Vec<u32> = []
+    /// Copies in program, game or system folders: never selected automatically.
+    pub dup_app: Set<u32> = Set.new()
+    pub dup_note: str = ""
+    pub dup_rows: Vec<DupLine> = []
+    pub dup_key: str = ""
+    /// Every live copy in the list: the selection is kept inside it.
+    pub dup_files: Set<u32> = Set.new()
+    /// Groups with two or more copies left, and the bytes their extra copies take.
+    pub dup_sum: Sum = Sum {}
+
+    // Clean up
+    pub clean: Vec<Vec<u32>> = []
+    pub clean_gen: u64 = 0
+    pub clean_on: [bool; 4] = [true, true, true, true]
+    pub clean_open: [bool; 4] = [false, false, false, false]
+    pub del: Running = Running {}
+    /// Items and bytes in the running delete.
+    pub del_total: Sum = Sum {}
+    /// Last finished delete: (permanent, done, bytes, failed).
+    pub last_delete: Option<(bool, u64, u64, u64)> = .None
+    pub emptying: bool = false
+    pub bin_freed: Option<u64> = .None
+
+    // Changes
+    pub diff: Option<Diff> = .None
+    pub diff_at: i64 = 0
+    pub changes: Vec<Change> = []
+    pub changes_key: str = ""
+    pub snap_checked: u64 = 0
+    /// Earlier automatic snapshots of this folder, and the snapshot files used lately: (path, name, details).
+    pub autos: Vec<(i64, str)> = []
+    pub snaps: Vec<(str, str, str)> = []
+    /// The list came from a snapshot file: old data, so nothing on disk may be deleted from it.
+    pub from_snapshot: bool = false
+    pub auto_snap: bool = true
+    pub snap_keep: u64 = 10
+
+    // Top bar and home screen
+    pub path_edit: bool = false
+    /// The path before the breadcrumb became a text field; restored if typing is abandoned.
+    pub path_before: str = ""
+    /// The field's path: 0 empty, 1 found, 2 missing. Checked once per edit: a network path can be slow.
+    pub path_state: u8 = 0
+    /// Used bytes of the drive being scanned whole, for the progress percentage.
+    pub scan_goal: u64 = 0
+    pub home: Option<Home> = .None
+    pub home_busy: bool = false
+    pub admin: bool = false
+    pub admin_tip: bool = false
+    /// The home card being dragged: (section, card), pointer travel, and the card it is over.
+    pub drag: Option<(u8, u64)> = .None
+    pub drag_x: f32 = 0.0
+    pub drag_y: f32 = 0.0
+    pub drop: u64 = 0
+    /// The drive last clicked, and when (milliseconds).
+    pub picked: str = ""
+    pub picked_at: i64 = 0
+    /// A folder is being dragged over the window: its name.
+    pub hovering: Option<str> = .None
+
+    pub playful: bool = true
+    /// Windows "Show animations" is off.
+    pub reduced: bool = false
+    /// File and folder names are masked everywhere (this session only).
+    pub hide: bool = false
+    /// Unix seconds and milliseconds, refreshed every turn.
+    pub now: i64 = 0
+    pub ms: i64 = 0
+
+    // What the window loop must do next
+    /// Presses that did not come through a control: the mouse's Back and Forward buttons, a dropped folder.
+    pub inbox: Vec<Msg> = []
+    pub edits: Vec<TreeChange> = []
+    /// Text for the clipboard.
+    pub copy: Option<str> = .None
+    pub quit: bool = false
+}
+
+/// Nothing should move: the system asks for reduced motion, or playful effects are off.
+pub fn App.still(s: App) -> bool { s.reduced || !s.playful }
+pub fn App.shows_root(s: App, t: Tree) -> bool { s.has_tree && !s.scan.on && same_path(s.path, t.name(0)) }
+/// The selection's total size.
+pub fn App.picked(s: App, t: Tree) -> u64 {
+    let n: u64 = 0
+    for i in s.selected.items_view() { n += t.size(i, s.mode) }
+    n
+}
+
+pub const NO_IX: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// What the window and the workers share: the job queue and the live counts.
+pub struct Live {
+    pub jobs: std.sync.Channel<Job>
+    pub out: std.sync.Channel<Done>
+    /// One per scan at a time (scan id % 4): a cancelled scan keeps its own until it has stopped.
+    pub scans: Vec<Progress>
+    pub hunt: Progress
+    pub del: Progress
+    pub hunt_done: Atomic<bool>
+}
+
+/// Work for the worker tasks.
+pub enum Job {
+    /// `keep`: how many automatic snapshots to keep; 0 saves none.
+    Scan { id: u64, root: str, opts: ScanOptions, keep: u64 }
+    Home
+    Delete { todo: Vec<Doomed>, permanent: bool, tree_id: (i64, u64) }
+    EmptyBin(str)
+    Stop
+}
+pub struct Doomed { pub node: u32, pub path: str, pub link: bool, pub dir: bool, pub size: u64 }
+
+/// What came back from a worker.
+pub enum Done {
+    Scanned { id: u64, tree: Tree }
+    ScanFailed { id: u64, why: str }
+    Home(Home)
+    Deleted { permanent: bool, tree_id: (i64, u64), out: Vec<(u32, str)> }
+    Emptied { freed: u64, why: str }
+}
+
+/// A change to the tree itself; applied when no job is reading it.
+pub enum TreeChange {
+    New { tree: Tree, snapshot: bool }
+    Drop
+    Remove { permanent: bool, tree_id: (i64, u64), out: Vec<(u32, str)> }
+    Rename { node: u32, name: str }
+}

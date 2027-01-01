@@ -1,0 +1,69 @@
+/// The background workers: scans, deletes, emptying the bin and reading the drives, so the window never waits.
+namespace spacehunter
+
+/// Takes jobs until Stop. Several run side by side, because a disconnected network drive can hold one for a while.
+pub fn worker(live: Live) needs { Win, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
+    while (try live.jobs.recv()).ok() is .Some(j) {
+        match j {
+            .Scan { id, root, opts, keep } => {
+                match try scan(root, opts, live.scans[id % 4]) {
+                    .Ok(t) => {
+                        // A cancelled scan is partial: comparing against it later would show everything it missed as new.
+                        let small: Option<Tree> = if keep > 0 && !live.scans[id % 4].cancelled() { .Some(t.folders_only()) } else { .None }
+                        let _ = live.out.send(.Scanned { id, tree: move t })
+                        if small is .Some(x) { save_auto_snapshot(x, keep) }
+                    }
+                    .Err(e) => { let _ = live.out.send(.ScanFailed { id, why: e.text() }) }
+                }
+            }
+            .Home => { let _ = live.out.send(.Home(load_home())) }
+            .Delete { todo, permanent, tree_id } => { let _ = live.out.send(.Deleted { permanent, tree_id, out: delete_all(todo, permanent, live.del) }) }
+            .EmptyBin(root) => {
+                let before = disk_space(root)
+                let why = ""
+                try { empty_recycle_bin(root)? } catch { e => why = "The Recycle Bin on $root could not be emptied (${e.text()}); it may already be empty" }
+                let freed: u64 = if before is .Some(b) && disk_space(root) is .Some(a) { sat_sub(a.1, b.1) } else { 0 }
+                let _ = live.out.send(.Emptied { freed, why })
+            }
+            .Stop => break
+        }
+    }
+}
+
+/// Deletes each item and says why where it failed ("" = gone). Recycling is one rename per item straight into
+/// $Recycle.Bin on a fixed NTFS drive; everything else goes through the Shell.
+/// Links never take the fast move: the Shell removes only the link.
+pub fn delete_all(todo: Vec<Doomed>, permanent: bool, p: Progress) -> Vec<(u32, str)> needs { Win, std.tasks.Tasks, std.sys.Clock } {
+    let out: Vec<(u32, str)> = []
+    let total: u64 = 0
+    for d in todo { total += d.size }
+    let bins: Map<str, str> = Map.new() // drive -> its bin, "" when only the Shell may be used
+    let touched: Set<str> = Set.new()
+    for d in todo {
+        let gone = false
+        if !permanent && !d.link {
+            // Once per drive. A volume mounted in a folder gets the drive's answer; its rename then fails and the Shell takes it.
+            let drive = std.text.lower(d.path[0..std.num.min<u64>(3, d.path.len())])
+            if bins.get_view(drive).is_none() { bins.insert(drive.clone(), recycle_bin_for(d.path, total) ?? "") }
+            let bin = bins.get(drive) ?? ""
+            if bin != "" && (try recycle_into(bin, d.path, d.size)).ok() is .Some(_) {
+                gone = true
+                let _ = touched.insert(bin)
+            }
+        }
+        let why = ""
+        if !gone { try { delete_one(d.path, d.link, d.dir, permanent)? } catch { e => why = "${d.path}: ${e.text()}" } }
+        let _ = p.files.fetch_add(1, .Relaxed)
+        let _ = p.bytes.fetch_add(d.size, .Relaxed)
+        out.push((d.node, why))
+    }
+    for b in touched.items_view() { recycle_bin_changed(b) }
+    out
+}
+
+/// The duplicate search, run beside the window while the tree stays as it is.
+pub fn hunt(t: Tree, min: u64, live: Live) -> Vec<DupGroup> needs { Win, std.tasks.Tasks } {
+    let found = find_duplicates(t, min, live.hunt)
+    live.hunt_done.store(true, .Release)
+    found
+}

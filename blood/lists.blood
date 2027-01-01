@@ -1,0 +1,249 @@
+/// The folder tree and the shared table parts: rows, headers, scrolling, and the Files, Duplicates and Changes tables.
+namespace spacehunter
+
+/// A mouse press as a Press; None for any other input.
+fn press(e: ui.InputEvent) -> Option<Press> {
+    match e.kind {
+        .Down { button, clicks } => .Some(Press { x: e.rect.x + e.x, y: e.rect.y + e.y, right: button is .Right, twice: clicks >= 2 && button is .Left, ctrl: e.mods.cmd || e.mods.ctrl, shift: e.mods.shift })
+        _ => .None
+    }
+}
+
+/// A file's glyph by category, as in assets/icons.
+fn file_glyph(c: Category) -> Glyph {
+    match c { .Video => .Video, .Audio => .Audio, .Image => .Photo, .Archive => .Zip, .Document => .Doc, .Code => .Code, .Executable => .Exe, _ => .File }
+}
+/// A 16 pt icon centred in a row, `x` from its left: an outline folder, or the file type in its category's colour.
+fn row_icon(s: App, t: Tree, i: u32, mut v: ui.View<Msg>, x: f32) {
+    let dir = t.nodes[i.to_u64()].is_dir()
+    let c = s.cats.of(t.ext(i))
+    v.row("icon", ui.Box { w: .Hug, h: .Fill, align: .Center, pad: ui.Insets { left: x, top: 0.0, right: 0.0, bottom: 0.0 }, style: v.style(ui.Style { blocks_input: false }) }) { mut v => glyph(mut v, "g", if dir { .Folder } else { file_glyph(c) }, 16.0, rgb(if dir { WEAK } else { c.color() })) }
+}
+
+/// The body of a list: the rows on screen, the wheel, and a scrollbar to drag. `row` draws row k.
+fn rows(s: App, mut v: ui.View<Msg>, l: List, w: f32, row: |mut ui.View<Msg>, u64| -> ()) {
+    let n = s.count(l)
+    let shown = s.fits(l)
+    let top = s.top[l.ix()]
+    let h = shown.to_f32() * l.row_h()
+    v.stack("rows", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+        v.col("list", ui.Box { w: .Fixed(w), h: .Fixed(h) }) { mut v =>
+            for k in top..std.num.min<u64>(top + shown, n) { row(mut v, k) }
+        }
+        if n > shown {
+            v.row("bar", ui.Box { w: .Fixed(w), h: .Fixed(h), pad: ui.Insets { left: w - 10.0, top: 0.0, right: 0.0, bottom: 0.0 }, style: v.style(ui.Style { blocks_input: false }) }) { mut v =>
+                v.stack("track", ui.Box { w: .Fixed(10.0), h: .Fixed(h) }) { mut v =>
+                    let th = max32(h * shown.to_f32() / n.to_f32(), 24.0)
+                    let y = (h - th) * top.to_f32() / (n - shown).to_f32()
+                    paint_box(mut v, 2.0, y, 6.0, th, rgb(if v.hover_within(v.scope_id()) { HOVER_EDGE } else { HOVER }), 3.0)
+                    v.on_drag { e => .Some(Msg.ScrollTo(l, clamp32((e.y - e.rect.y - th / 2.0) / max32(h - th, 1.0), 0.0, 1.0))) }
+                    v.decorative()
+                }
+            }
+        }
+    }
+    v.on_input_masked(ui.InputMask.of(.Wheel).with(.Leave), { move e => match e.kind {
+        .Wheel { dx: _, dy, precise: _ } => {
+            let d = dy / l.row_h()
+            ui.Reply<Msg>.Send(.Scroll(l, if d > 0.0 { std.num.max<i64>(d.to_i64(), 1) } else { std.num.min<i64>(d.to_i64(), -1) }))
+        }
+        .Leave => .Send(.Hover(NONE, NO_IX, 0.0, 0.0))
+        _ => .Pass
+    } })
+}
+
+/// One table row: selection, the pointer's highlight, its accessible name, and presses.
+fn row_style(mut v: ui.View<Msg>, k: u64, picked: bool, hot: bool) -> ui.StyleId {
+    // Rows are see-through at rest: tables lie on the window, the tree on its tile.
+    let _ = k
+    v.style(ui.Style { radius: 10.0, bg: .Some(if picked { rgb(HOVER) } else if hot { rgb(RAISED) } else { ui.Color.clear() }), hover_bg: .Some(rgb(if picked { HOVER } else { RAISED })) })
+}
+
+fn head_cell(mut v: ui.View<Msg>, key: str, name: str, x: f32, w: f32, numeric: bool) {
+    let _ = key
+    let _ = if numeric { paint_str(mut v, x + w - 10.0, 4.0, name, font(12.5), rgb(WEAK), 1) } else { paint_str(mut v, x, 4.0, name, font(12.5), rgb(WEAK)) }
+}
+/// Text in a table cell: numbers end 10 before the cell's right edge, clear of the next column.
+fn put_cell(mut v: ui.View<Msg>, x: f32, w: f32, numeric: bool, s: str, f: ui.Font, c: ui.Color, how: Cut, h: f32 = ROW_H) {
+    let shown = fit(mut v, s, f, w - 10.0, how)
+    let y = (h - f.size_pt * 1.4) / 2.0
+    let _ = if numeric { paint_str(mut v, x + w - 10.0, y, shown, f, c, 1) } else { paint_str(mut v, x, y, shown, f, c) }
+}
+
+// ---------- folder tree ----------
+
+/// A tree row's line of text, above its bar.
+const LINE_H: f32 = 32.0
+
+fn tree_panel(s: App, t: Tree, mut v: ui.View<Msg>) needs { std.sys.Clock } {
+    let w = s.side_w()
+    let m = s.mode
+    let other: SizeMode = if m is .Logical { .Allocated } else { .Logical }
+    let (size_name, other_name) = if m is .Logical { ("Size", "On disk") } else { ("On disk", "Size") }
+    let widths: [f32; 6] = [64.0, 86.0, if s.cols[0] { 86.0 } else { 0.0 }, if s.cols[1] { 82.0 } else { 0.0 }, if s.cols[2] { 118.0 } else { 0.0 }, if s.diff is .Some(_) { 90.0 } else { 0.0 }]
+    let rw = w - 24.0
+    let name_w = rw - 10.0
+    for x in widths { name_w -= x }
+    name_w = max32(name_w, 120.0)
+    v.col("tree", ui.Box { w: .Fixed(w), h: .Fixed(s.tile_h()), pad: ui.Insets.xy(12.0, 0.0), style: v.style(ui.Style { clip_children: true, radius: 28.0, bg: .Some(rgb(CARD)) }) }) { mut v =>
+        // The open folder's total, and the way up from it.
+        v.stack("top", ui.Box { w: .Fixed(rw), h: .Fixed(TREE_TOP) }) { mut v =>
+            let n = t.nodes[s.root.to_u64()]
+            let room = rw - 24.0 - (if s.root == 0 { 0.0 } else { 44.0 })
+            let _ = paint_str(mut v, 12.0, 14.0, fmt_size(t.size(s.root, m)), strong(38.0), rgb(TEXT))
+            let sum = "${fmt_count(n.files)} files in ${fmt_count(n.dirs)} folders"
+            let _ = paint_str(mut v, 12.0, 65.0, fit(mut v, if s.root == 0 { sum } else { "${leaf(display_name(t, s.root, s.hide))} · $sum" }, font(14.0), room, .End), font(14.0), rgb(WEAK))
+            v.describe_label("${display_name(t, s.root, s.hide)}: ${fmt_size(t.size(s.root, m))}, $sum")
+            if s.root != 0 { v.row("at", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: rw - 46.0, top: 20.0, right: 0.0, bottom: 0.0 } }) { mut v => icon_btn(mut v, "up", .Up, "Up one folder", "Up one folder", .Some(RAISED), .Up, 36.0, true) } }
+        }
+        v.stack("head", ui.Box { w: .Fixed(rw), h: .Fixed(HEAD_H) }) { mut v =>
+            head_cell(mut v, "n", "Name", 12.0, name_w, false)
+            let x = name_w
+            for (k, h) in [(0u64, "Share"), (1, size_name), (2, other_name), (3, "Files"), (4, "Modified"), (5, "Change")] {
+                if widths[k] > 0.0 { head_cell(mut v, h, h, x, widths[k], k != 4) }
+                x += widths[k]
+            }
+            v.describe_label("Columns. Right-click to choose them")
+            tip(mut v, "Right-click to choose columns", 200.0, HEAD_H)
+        }
+        v.on_input_masked(ui.InputMask.of(.Down), { move e => if press(e) is .Some(p) && p.right { ui.Reply<Msg>.Send(.OpenMenu(.Columns, p.x, p.y)) } else { .Pass } })
+        rows(s, mut v, .Tree, rw) { mut v, k =>
+            let (i, lvl) = s.rows[k]
+            let sys = i == SYS_ROW
+            let hot = s.hover == i
+            let st = row_style(mut v, k, s.selected.contains(i), hot)
+            v.stack_ix(k, ui.Box { w: .Fixed(rw), h: .Fixed(TREE_H), style: st }) { mut v =>
+                let x0 = 6.0 + lvl.to_f32() * 14.0
+                let tx = x0 + 40.0
+                let open = s.expanded.contains(i)
+                if sys {
+                    put_cell(mut v, tx, name_w - tx, false, "System files (${s.sys.count})", font(14.0), rgb(WEAK), .End, LINE_H)
+                    share_bar(mut v, x0 + 6.0, rw - 18.0, s.sys.bytes, t.size(0, m), rgb(HOVER_EDGE))
+                    put_cell(mut v, name_w, widths[0], true, fmt_share(s.sys.bytes, t.size(0, m)), font(13.0), rgb(WEAK), .End, LINE_H)
+                    put_cell(mut v, name_w + widths[0], widths[1], true, fmt_size(s.sys.bytes), font(14.0), rgb(WEAK), .End, LINE_H)
+                    v.describe_label("System files, ${s.sys.count} items, ${fmt_size(s.sys.bytes)}")
+                    v.describe(if open { ui.EXPANDED } else { 0 }, "")
+                } else {
+                    let n = t.nodes[i.to_u64()]
+                    let ink = if n.flags & F_ERROR != 0 { WARN } else if protected(t, i) { WEAK } else { TEXT }
+                    let ext = t.ext(i).to_owned()
+                    // The extension as a badge at the end of the name, while the pointer is on the row.
+                    let badge = if hot && !n.is_dir() && ext != "" { v.measure_text(std.text.upper(ext), font(10.5)) + 16.0 } else { 0.0 }
+                    put_cell(mut v, tx, name_w - tx - badge, false, display_name(t, i, s.hide), font(14.0), rgb(ink), .End, LINE_H)
+                    if badge > 0.0 {
+                        paint_box(mut v, name_w - badge - 2.0, 8.0, badge - 6.0, 16.0, rgb(BASE), 4.0)
+                        let _ = paint_str(mut v, name_w - badge + 3.0, 8.5, std.text.upper(ext), font(10.5), rgb(WEAK))
+                    }
+                    let size = t.size(i, m)
+                    let whole = if n.parent == NONE { size } else { t.size(n.parent, m) }
+                    // The same colours as on the map: a folder's own, a file's type.
+                    share_bar(mut v, x0 + 6.0, rw - 18.0, size, whole, rgb(if n.parent == NONE { WEAK } else if n.is_dir() { folder_color(n.name) } else { s.cats.of(ext).color() }))
+                    put_cell(mut v, name_w, widths[0], true, fmt_share(size, whole), font(13.0), rgb(WEAK), .End, LINE_H)
+                    let x = name_w + widths[0]
+                    put_cell(mut v, x, widths[1], true, fmt_size(size), strong(14.0), rgb(TEXT), .End, LINE_H)
+                    x += widths[1]
+                    if s.cols[0] { put_cell(mut v, x, widths[2], true, fmt_size(t.size(i, other)), font(14.0), rgb(WEAK), .End, LINE_H) }
+                    x += widths[2]
+                    if s.cols[1] && n.is_dir() { put_cell(mut v, x, widths[3], true, fmt_count(n.files), font(14.0), rgb(WEAK), .End, LINE_H) }
+                    x += widths[3]
+                    if s.cols[2] { put_cell(mut v, x, widths[4], false, fmt_time(n.mtime), font(13.0), rgb(WEAK), .End, LINE_H) }
+                    x += widths[4]
+                    if s.diff is .Some(d) && (!d.dirs_only || n.is_dir()) {
+                        // A folders-only snapshot has no files to compare. The sign carries the meaning, not the colour.
+                        let delta = d.delta(t, i, m)
+                        if delta != 0 { put_cell(mut v, x, widths[5], true, fmt_delta(delta), font(14.0), rgb(if delta > 0 { TEXT } else { WEAK }), .End, LINE_H) }
+                    }
+                    v.describe_label("${display_name(t, i, s.hide)}, ${fmt_size(size)}, level ${lvl + 1}${if n.flags & F_ERROR != 0 { ", some of its contents could not be read" } else { "" }}")
+                    v.describe((if s.selected.contains(i) { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }) | (if open && n.is_dir() { ui.EXPANDED } else { 0 }), "")
+                }
+                if sys || (t.nodes[i.to_u64()].is_dir() && t.nodes[i.to_u64()].child_count > 0) {
+                    v.row("arrow", ui.Box { w: .Hug, h: .Fixed(LINE_H), align: .Center, pad: ui.Insets { left: x0, top: 0.0, right: 0.0, bottom: 0.0 }, style: v.style(ui.Style { blocks_input: false }) }) { mut v => glyph(mut v, "g", if open { .Down } else { .Right }, 16.0, rgb(WEAK)) }
+                }
+                v.row("sign", ui.Box { w: .Hug, h: .Fixed(LINE_H), style: v.style(ui.Style { blocks_input: false }) }) { mut v =>
+                    if sys { v.row("lock", ui.Box { w: .Hug, h: .Fill, align: .Center, pad: ui.Insets { left: x0 + 18.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => glyph(mut v, "g", .Lock, 16.0, rgb(WEAK)) } } else { row_icon(s, t, i, mut v, x0 + 18.0) }
+                }
+            }
+            v.on_input_masked(ui.InputMask.of(.Down).with(.Move), { move e => match press(e) {
+                .Some(p) => ui.Reply<Msg>.Send(.TreeRow(k, p))
+                .None => if s.hover != i { .Send(.Hover(i, NO_IX, 0.0, 0.0)) } else { .Pass }
+            } })
+        }
+    }
+}
+/// The bar under a tree row, from `x` to `end`: nothing for an empty entry.
+fn share_bar(mut v: ui.View<Msg>, x: f32, end: f32, part: u64, whole: u64, c: ui.Color) {
+    let track = max32(end - x, 10.0)
+    paint_box(mut v, x, 34.0, track, 6.0, rgb(HOVER), 3.0)
+    if part > 0 { paint_box(mut v, x, 34.0, max32(track * clamp32(part.to_f32() / std.num.max<u64>(whole, 1).to_f32(), 0.0, 1.0), 6.0), 6.0, c, 3.0) }
+}
+
+// ---------- file tables ----------
+
+/// Column edges of the file tables: name, size, on disk, modified, folder, end. Name and Folder share what is left.
+fn file_cols(s: App) -> [f32; 6] {
+    let w = s.main_w() - 12.0
+    let disk: f32 = if s.files_alloc { 88.0 } else { 0.0 }
+    let rest = max32(w - 44.0 - 88.0 - disk - 126.0, 200.0)
+    let a = 44.0 + rest * 0.5
+    [44.0, a, a + 88.0, a + 88.0 + disk, a + 88.0 + disk + 126.0, w]
+}
+
+fn file_head(s: App, mut v: ui.View<Msg>) {
+    let x = file_cols(s)
+    v.row("head", ui.Box { w: .Fill, h: .Fixed(HEAD_H) }) { mut v =>
+        v.spacer("tick", .Fixed(44.0), .Fill)
+        for (k, c, name) in [(0u64, SortCol.Name, "Name"), (1, .Size, "Size"), (2, .Alloc, "On disk"), (3, .Modified, "Modified")] {
+            if c == SortCol.Alloc && !s.files_alloc { continue }
+            let on = s.sort == c
+            let num = k == 1 || k == 2
+            v.button_box(name, "$name${if on { if s.sort_down { " ↓" } else { " ↑" } } else { "" }}", .Fixed(x[k + 1] - x[k]), .Fixed(HEAD_H), v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), color: .Some(rgb(if on { TEXT } else { WEAK })), hover_color: .Some(rgb(TEXT)), font: font(12.5), text_align: .Some(if num { .Right } else { .Left }), pad: ui.Insets { left: 0.0, top: 0.0, right: 10.0, bottom: 0.0 } }), .Sort(c))
+            v.describe_click_label("Sort by $name")
+            v.cursor(.Pointer)
+        }
+        v.text_box("folder", "Folder", .Fixed(x[5] - x[4]), .Fixed(HEAD_H), v.style(ui.Style { color: .Some(rgb(WEAK)), font: font(12.5) }))
+    }
+}
+
+/// One file in Files or Duplicates. `keep`: the copy of its group that stays, shown as a "Keep" pill instead of a tick box.
+fn file_line(s: App, t: Tree, mut v: ui.View<Msg>, k: u64, i: u32, keep: bool, send: |Press| -> Msg) needs { std.sys.Clock } {
+    let x = file_cols(s)
+    let n = t.nodes[i.to_u64()]
+    let on = s.selected.contains(i)
+    let st = row_style(mut v, k, on, s.hover == i)
+    let dir = if n.parent == NONE { "" } else { mask(t.path(n.parent), s.hide) }
+    v.stack_ix(k, ui.Box { w: .Fixed(s.main_w()), h: .Fixed(ROW_H), style: st }) { mut v =>
+        if keep {
+            paint_box(mut v, 2.0, 6.0, 38.0, 18.0, rgb(HOVER_EDGE), 9.0)
+            let _ = paint_str(mut v, 21.0, 7.0, "Keep", font(11.5), rgb(TEXT), 0)
+        } else {
+            paint_box(mut v, 6.0, 6.0, 18.0, 18.0, rgb(if on { ACCENT } else { BASE }), 5.0)
+            if !on { paint_edge(mut v, 6.0, 6.0, 18.0, 18.0, rgb(HOVER_EDGE), 1.0, 5.0) }
+        }
+        put_cell(mut v, x[0] + 22.0, x[1] - x[0] - 22.0, false, display_name(t, i, s.hide), font(14.0), rgb(TEXT), .End)
+        put_cell(mut v, x[1], x[2] - x[1], true, fmt_size(n.size), font(14.0), rgb(TEXT), .End)
+        if s.files_alloc { put_cell(mut v, x[2], x[3] - x[2], true, fmt_size(n.alloc), font(14.0), rgb(WEAK), .End) }
+        put_cell(mut v, x[3], x[4] - x[3], false, fmt_time(n.mtime), font(13.0), rgb(WEAK), .End)
+        // Drive and the last folders stay; whole folder names are cut from the middle.
+        put_cell(mut v, x[4], x[5] - x[4], false, dir, font(14.0), rgb(WEAK), .Middle)
+        v.describe_label("${display_name(t, i, s.hide)}, ${fmt_size(n.size)}, in $dir${if keep { ", this copy stays" } else { "" }}")
+        v.describe(if on { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        if on && !keep { v.row("check", ui.Box { w: .Hug, h: .Fill, align: .Center, pad: ui.Insets { left: 6.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => glyph(mut v, "g", .Check, 18.0, rgb(ON_ACCENT)) } }
+        row_icon(s, t, i, mut v, x[0])
+    }
+    v.on_input_masked(ui.InputMask.of(.Down).with(.Move), { move e => match press(e) {
+        .Some(p) => ui.Reply<Msg>.Send(send(p))
+        .None => if s.hover != i { .Send(.Hover(i, NO_IX, 0.0, 0.0)) } else { .Pass }
+    } })
+}
+
+/// A path that selects its entry, with the usual right-click menu (Breakdown, Clean up).
+fn path_link(s: App, t: Tree, mut v: ui.View<Msg>, i: u32, w: f32, how: Cut) {
+    let path = mask(t.path(i), s.hide)
+    v.stack_ix(i.to_u64(), ui.Box { w: .Fixed(w), h: .Fixed(24.0), style: v.style(ui.Style { radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(rgb(RAISED)) }) }) { mut v =>
+        let shown = fit(mut v, path, font(14.0), w - 12.0, how)
+        let _ = paint_str(mut v, 6.0, 2.5, shown, font(14.0), rgb(TEXT))
+        v.describe_label(path)
+        if shown != path { tip(mut v, path, w, 24.0) }
+    }
+    v.on_input_masked(ui.InputMask.of(.Down), { move e => match press(e) { .Some(p) => ui.Reply<Msg>.Send(.PathRow(i, p)), .None => .Pass } })
+}

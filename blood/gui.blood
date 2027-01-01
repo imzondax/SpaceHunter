@@ -1,0 +1,394 @@
+/// The window: opens it, runs it beside the workers, and lays out its parts.
+namespace spacehunter
+
+shareable extern service Shim {
+    fn attach(host: u64, caption: u32, line: u32, text: u32) -> u32 = "spacehunter_attach"
+    fn poll(@ptr mut out: [u16], cap: u32) -> u32 = "spacehunter_poll"
+    fn asset(id: u32, @ptr mut out: [u8], cap: u32) -> u32 = "spacehunter_asset"
+    fn drop_console() = "spacehunter_drop_console"
+}
+
+/// A file built into the program: 0 the logo.
+fn asset(id: u32) -> Vec<u8> needs { Shim } {
+    let b: Vec<u8> = Vec.filled(262_144, 0u8)
+    let n = Shim.asset(id, mut b, 262_144)
+    b[0..n.to_u64()].to_vec()
+}
+
+/// 0xRRGGBB as Windows wants it.
+fn bgr(c: u32) -> u32 { ((c & 0xFF) << 16) | (c & 0xFF00) | (c >> 16) }
+
+/// Settings and the last view, from the app folder.
+fn new_app() -> App needs { Win, std.sys.Fs, std.sys.Clock } {
+    let s = App {}
+    s.ms = std.time.wall_ns() / 1_000_000
+    s.now = s.ms / 1000
+    for l in load_list("categories.txt") { if category_named(field(l, 1)) is .Some(c) { s.cats.set(field(l, 0), c) } }
+    // The last scanned location if it still exists, else empty (the field shows a placeholder).
+    let recent = load_list("recent.txt")
+    if recent.len() > 0 && is_dir(field(recent[0], 0)) {
+        s.path = field(recent[0], 0)
+        s.path_state = 1
+    }
+    let view = load_list("view.txt")
+    if view.len() > 0 {
+        for x in TABS { if x.1 == field(view[0], 0) { s.tab = x.0 } }
+        s.treemap = field(view[0], 1) == "treemap"
+    }
+    s.auto_snap = !has_app_file("snapshots-off")
+    let keep = load_list("snapshot-limit.txt")
+    if keep.len() > 0 && whole(keep[0].trim().clone()) is .Some(n) && n >= 1 { s.snap_keep = n.to_u64() }
+    s.playful = !has_app_file("playful-off")
+    s.reduced = reduced_motion()
+    s.admin = Win.is_admin() != 0
+    s.admin_tip = !s.admin && !has_app_file("admin-tip-dismissed")
+    s
+}
+
+/// Opens the window; `open` is scanned at once.
+pub fn run_gui(open: Option<str>) needs { Win, Shim, ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    Shim.drop_console()
+    let live = Live {
+        jobs: std.sync.Channel.unbounded<Job>(), out: std.sync.Channel.unbounded<Done>(), scans: [Progress.new(), Progress.new(), Progress.new(), Progress.new()]
+        hunt: Progress.new(), del: Progress.new(), hunt_done: Atomic.new(false)
+    }
+    scope {
+        // Enough that cancelled scans and a slow network drive never hold up a delete.
+        let a = fork { worker(live) }
+        let b = fork { worker(live) }
+        let c = fork { worker(live) }
+        let d = fork { worker(live) }
+        let e = fork { worker(live) }
+        let f = fork { worker(live) }
+        window(live, open)
+        // The window is gone. A worker may be stuck on a disconnected network drive: leave now instead of waiting for it.
+        // Deletes are finished by then, because the window does not close during one.
+        Win.exit(0)
+        let _ = (a.join(), b.join(), c.join(), d.join(), e.join(), f.join())
+    }
+    let Live { jobs, out, .. } = move live
+    jobs.release()
+    out.release()
+}
+
+fn window(live: Live, open: Option<str>) needs { Win, Shim, ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let s = new_app()
+    let tree = Tree.new("", 0)
+    refresh_home(mut s, live)
+    if open is .Some(p) {
+        s.path = absolute(p)
+        start_scan(mut s, live)
+    }
+    while pass(mut r, mut s, tree, live, false) {
+        while s.edits.len() > 0 {
+            let .Some(c) = (try s.edits.remove(0)).ok() else { break }
+            edit(mut s, mut tree, move c)
+        }
+        if s.hunt.on {
+            let min = s.hunt_min
+            let (open, found) = scope {
+                let job = fork { hunt(tree, min, live) }
+                let open = pass(mut r, mut s, tree, live, true)
+                live.hunt.set_cancel(live.hunt.cancelled() || !open)
+                (open, match job.join() { .Ok(v) => v, .Err(_) => [] })
+            }
+            if !open { return }
+            // Off: a new scan or Home came meanwhile, so these numbers belong to a tree that is going away.
+            if s.hunt.on { hunted(mut s, tree, found, live.hunt.cancelled()) }
+        }
+        sync(mut s, tree)
+        r.invalidate_others(std.u64.MAX)
+        r.wake_now()
+    }
+}
+
+fn hunted(mut s: App, t: Tree, found: Vec<DupGroup>, cancelled: bool) needs { std.sys.Clock } {
+    s.hunt.on = false
+    s.dup_ran = true
+    s.dup_keep = Map.new()
+    s.dup_note = ""
+    s.dup_app = Set.new()
+    for g in found { for i in g.files { if in_app_folder(t, i) { let _ = s.dup_app.insert(i) } } }
+    let secs = (std.time.wall_ns() / 1_000_000 - s.hunt.start).to_f64() / 1000.0
+    s.status = if cancelled { "Duplicate search cancelled: ${found.len()} groups so far, not every file was compared" } else { "${found.len()} duplicate groups found in ${std.text.fmt_f64_fixed_ties_even(secs, 1)} s" }
+    s.dups = found.clone()
+    s.ver += 1
+}
+
+/// Runs the window until the tree has to change, a hunt begins or (while hunting) the hunt ends. False: it closed.
+fn pass(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App, tree: Tree, live: Live, hunting: bool) -> bool
+    needs { Win, Shim, ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let path: Vec<u16> = Vec.filled(32768, 0u16)
+    let attached = false
+    while r.next(mut s,
+        { s, mut sh =>
+            sh.window_with(ui.app.MAIN, "SpaceHunter", ui.app.WindowSpec {
+                kind: .Standard { initial_size: ui.Size { w: 1400.0, h: 860.0 }, min: .Some(ui.Size { w: 900.0, h: 560.0 }) }
+                motion: if s.still() { .Reduced } else { .Full }, capacity: 4096
+            })
+            sh.on_close(.CloseAsked)
+            sh.on_change({ i => Msg.Resized(i.w, i.h, i.focused) })
+            let busy = s.scan.on || s.hunt.on || s.del.on || s.emptying || s.home_busy
+            // Smooth while something moves; otherwise only often enough for the counts.
+            if s.moving() { sh.every("frame", std.time.millis(16), .Tick) } else if busy { sh.every("poll", std.time.millis(100), .Tick) }
+        },
+        { _, s, mut v => draw(s, tree, live, mut v) },
+        { mut s, move m, mut cmds =>
+            let (typing, naming) = (s.path_edit, s.dialog is .Rename { node: _, name: _ })
+            handle(mut s, tree, live, move m, mut cmds)
+            // A field that just appeared is ready to type in.
+            if s.path_edit && !typing { cmds.focus(ui.key("root").child("page").child("bar").child("controls").child("location").child("edit")) }
+            if s.dialog is .Rename { node: _, name: _ } && !naming { cmds.focus(ui.key("root").child("dialog").child("centre").child("card").child("name")) }
+        }) {
+        let again = false
+        if s.logo.is_none() && !attached {
+            attached = true
+            let _ = Shim.attach(r.window_handle(ui.app.MAIN), bgr(PANEL), bgr(LINE), bgr(TEXT))
+            if (try image.decode(asset(0).view_of(), image.Caps {})).ok() is .Some(im) {
+                r.with_window(ui.app.MAIN) { mut w => s.logo = w.upload_image(im.pixels.view_of(), im.w.to_u64(), im.h.to_u64()) }
+            }
+            again = true
+        }
+        let ev = Shim.poll(mut path, 32768)
+        if ev != 0 {
+            again = true
+            if ev & 1 != 0 { s.inbox.push(.Back) }
+            if ev & 2 != 0 { s.inbox.push(.Forward) }
+            if ev & 4 != 0 { s.hovering = .Some(leaf(from_wide(path))) }
+            if ev & 16 != 0 { s.hovering = .None }
+            if ev & 8 != 0 {
+                s.hovering = .None
+                // A dropped folder is scanned; a dropped file scans its folder.
+                let p = from_wide(path)
+                if !s.scan.on { s.inbox.push(.ScanPath(if is_dir(p) { p } else { parent_of(p) })) }
+            }
+        }
+        while live.out.try_recv() is .Ok(d) {
+            arrive(mut s, tree, live, move d)
+            again = true
+        }
+        if s.copy is .Some(c) { r.with_window(ui.app.MAIN) { mut w => let _ = w.clipboard_write(c) } }
+        s.copy = .None
+        while s.inbox.len() > 0 {
+            let .Some(m) = (try s.inbox.remove(0)).ok() else { break }
+            let cmds = ui.Cmds.new<Msg>()
+            handle(mut s, tree, live, move m, mut cmds)
+        }
+        if again {
+            r.invalidate_others(std.u64.MAX)
+            r.wake_now()
+        }
+        if hunting { if live.hunt_done.load(.Acquire) { return true } } else if s.edits.len() > 0 || s.hunt.on { return true }
+        if s.quit { return false }
+    }
+    false
+}
+
+/// Something on screen is moving, so it is drawn about 60 times a second.
+pub fn App.moving(s: App) -> bool {
+    !s.still() && ((s.scan.on && !s.has_tree) || (s.del.on && s.tab is .Cleanup) || s.ms - s.zoom.start < 300)
+}
+
+fn draw(s: App, t: Tree, live: Live, mut v: ui.View<Msg>) needs { std.sys.Clock } {
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(rgb(PANEL)) }) }) { mut v =>
+        keys(s, mut v)
+        v.col("page", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            top_bar(s, t, live, mut v)
+            if s.has_tree { results(s, t, live, mut v) }
+            else if s.scan.on { scan_screen(s, live, mut v) } else { home_page(s, mut v) }
+            status_bar(s, t, live, mut v)
+        }
+        popup(s, t, mut v)
+        dialog(s, t, mut v)
+        if s.hovering is .Some(name) { drop_overlay(name, s.w, s.h, mut v) }
+    }
+}
+
+fn keys(s: App, mut v: ui.View<Msg>) {
+    if !(s.dialog is .None) { return }
+    v.key(.F { n: 5 }, ui.Mods {}, .Scan)
+    // Ctrl+O does what the Browse icon does; Scan (F5) is a separate step.
+    v.key(.Char { ch: 111 }, ui.Mods { cmd: true }, .Browse)
+    if !s.has_tree { return }
+    if !s.selected.is_empty() {
+        v.key(.Delete, ui.Mods {}, .DeleteKey(false))
+        v.key(.Delete, ui.Mods { shift: true }, .DeleteKey(true))
+    }
+    if s.tab is .Explore {
+        if s.root != 0 { v.key(.Backspace, ui.Mods {}, .Back) }
+        if s.selected.len() == 1 { v.key(.Enter, ui.Mods {}, .Enter) }
+    }
+}
+
+// ---------- menus ----------
+
+/// One entry of a menu.
+fn item(mut v: ui.View<Msg>, key: str, s: str, bold: bool, on: bool, move msg: Msg) {
+    let st = v.style(ui.Style { radius: 8.0, pad: ui.Insets.xy(10.0, 6.0), bg: .Some(ui.Color.clear()), hover_bg: .Some(if on { rgb(HOVER) } else { ui.Color.clear() }), color: .Some(if on { rgb(TEXT) } else { faded(WEAK, 0.5) }), font: if bold { strong(14.0) } else { font(14.0) } })
+    if on {
+        v.button_box(key, s, .Fill, .Fixed(30.0), st, move msg)
+        v.cursor(.Pointer)
+    } else {
+        v.text_box(key, s, .Fill, .Fixed(30.0), st)
+        v.describe(ui.DISABLED, "")
+    }
+}
+fn rule(mut v: ui.View<Msg>, key: str) { v.rect(key, ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(rgb(LINE)) }) }) }
+
+/// The open menu over a see-through sheet: a click anywhere else or Esc closes it.
+fn popup(s: App, t: Tree, mut v: ui.View<Msg>) needs { std.sys.Clock } {
+    if s.menu is .None { return }
+    let (w, h, pad): (f32, f32, f32) = match s.menu {
+        .File => (236.0, 250.0, 10.0), .Filters => (324.0, 160.0, 12.0), .Settings => (332.0, 560.0, 16.0), .Columns => (180.0, 130.0, 10.0)
+        .FilesCategory => (200.0, 400.0, 10.0), .SnapDate => (240.0, 320.0, 10.0), .DriveCard(_) => (200.0, 80.0, 10.0), .QuickCard(_) => (200.0, 120.0, 10.0), _ => (290.0, 340.0, 10.0)
+    }
+    let x = clamp32(s.menu_x, 8.0, max32(s.w - w - 8.0, 8.0))
+    let y = clamp32(s.menu_y, 8.0, max32(s.h - h - 8.0, 8.0))
+    v.stack("menu", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CloseMenu)
+        v.rect("away", ui.Box { w: .Fill, h: .Fill })
+        v.on_input_masked(ui.InputMask.of(.Down), { move _ => ui.Reply<Msg>.Send(.CloseMenu) })
+        v.decorative()
+        v.col("at", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.col("panel", ui.Box { w: .Fixed(w), h: .Hug, max_h: s.h - 16.0, pad: ui.Insets.all(pad), gap: 2.0, style: v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(rgb(CARD)), radius: 16.0, shadow_blur: 28.0, shadow_dy: 8.0, shadow_alpha: 0.43, fade_enter: true }) }) { mut v => menu_body(s, t, mut v, w - pad * 2.0) }
+        }
+    }
+}
+
+fn menu_body(s: App, t: Tree, mut v: ui.View<Msg>, w: f32) needs { std.sys.Clock } {
+    match s.menu {
+        .None => {}
+        .File => {
+            item(mut v, "new", "New scan", false, s.has_tree && !s.scan.on, .Home)
+            item(mut v, "open", "Open snapshot…", false, true, .OpenSnapshot)
+            item(mut v, "save", "Save snapshot…", false, s.has_tree, .SaveSnapshot)
+            item(mut v, "compare", "Compare with snapshot…", false, s.has_tree, .CompareSnapshot)
+            rule(mut v, "r")
+            item(mut v, "html", "Export HTML report…", false, s.has_tree, .Export(.Html))
+            item(mut v, "json", "Export JSON…", false, s.has_tree, .Export(.Json))
+            item(mut v, "csv", "Export CSV…", false, s.has_tree, .Export(.Csv))
+        }
+        .Filters => {
+            label(mut v, "i", "Include", 12.0, WEAK)
+            input(mut v, "inc", "Include", s.include, "*.mp4, *.mkv", .Fixed(w), { move x => Msg.Include(x) })
+            v.spacer("g", .Fill, .Fixed(4.0))
+            label(mut v, "e", "Exclude", 12.0, WEAK)
+            input(mut v, "exc", "Exclude", s.exclude, "node_modules, **/.git", .Fixed(w), { move x => Msg.Exclude(x) })
+        }
+        .Settings => settings(s, mut v, w)
+        .Columns => {
+            let names = [if s.mode is .Logical { "On disk" } else { "Size" }, "Files", "Modified"]
+            for k in 0..3u64 { tick_item(mut v, "c$k", names[k], s.cols[k], .Column(k)) }
+        }
+        .FilesCategory => {
+            item(mut v, "any", "Any category", s.q_cat.is_none(), true, .Cat(.None))
+            for c in CATEGORIES {
+                let on = s.q_cat is .Some(x) && x == c
+                v.row(c.name(), ui.Box { h: .Hug, align: .Center }) { mut v =>
+                    paint_disc(mut v, 8.0, 15.0, 5.0, rgb(c.color()))
+                    v.spacer("s", .Fixed(16.0), .Fixed(1.0))
+                    item(mut v, "i", c.name(), on, true, .Cat(.Some(c)))
+                }
+            }
+        }
+        .SnapDate => {
+            for k in 0..std.num.min<u64>(s.autos.len(), 20) { item(mut v, "d$k", fmt_time(s.autos[k].0), s.autos[k].0 == s.diff_at, true, .PickSnap(k)) }
+            rule(mut v, "r")
+            item(mut v, "file", "Open a snapshot file…", false, true, .CompareSnapshot)
+        }
+        .DriveCard(k) => if s.home is .Some(h) && k < h.drives.len() { card_menu(mut v, h.drives[k].root) }
+        .QuickCard(k) => if s.home is .Some(h) && k < h.quick.len() {
+            card_menu(mut v, h.quick[k].path)
+            rule(mut v, "r")
+            item(mut v, "hide", "Remove from this list", false, true, .HidePath(h.quick[k].path.clone()))
+        }
+        .DupCopy(g, i) => {
+            item(mut v, "keep", "Keep this copy", false, true, .Keep(g, i))
+            rule(mut v, "r0")
+            entry_menu(s, t, i, mut v)
+        }
+        .Entry(i) => entry_menu(s, t, i, mut v)
+    }
+}
+fn card_menu(mut v: ui.View<Msg>, path: str) {
+    item(mut v, "scan", "Scan", true, true, .ScanPath(path.clone()))
+    item(mut v, "open", "Open in Explorer", false, true, .OpenPath(path.clone()))
+}
+/// A menu row with a tick box; the menu stays open.
+fn tick_item(mut v: ui.View<Msg>, key: str, s: str, on: bool, move msg: Msg) {
+    v.row(key, ui.Box { h: .Fixed(30.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { radius: 8.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(rgb(HOVER)) }) }) { mut v =>
+        tick(mut v, "t", s, on, true, move msg)
+        label(mut v, "l", s, 14.0, TEXT)
+    }
+}
+
+/// The right-click menu of any entry.
+fn entry_menu(s: App, t: Tree, i: u32, mut v: ui.View<Msg>) {
+    let n = t.nodes[i.to_u64()]
+    if n.is_dir() {
+        if s.tab is .Explore && !s.treemap {
+            item(mut v, "go", "Open", true, true, .Root(i))
+            rule(mut v, "r1")
+        }
+        item(mut v, "launch", "Open folder", true, true, .Launch(i))
+        item(mut v, "reveal", "Show in file manager", false, true, .Reveal(i))
+    } else {
+        // Opens with the default app, as a double-click in Explorer would (programs run).
+        item(mut v, "launch", "Open file", true, true, .Launch(i))
+        item(mut v, "reveal", "Open folder", false, true, .Reveal(i))
+    }
+    rule(mut v, "r2")
+    item(mut v, "copy", "Copy path", false, true, .Copy(i))
+    item(mut v, "tree", "Show in tree", false, true, .ShowInTree(i))
+    item(mut v, "zoom", "Zoom treemap here", false, true, .Zoom(i))
+    if protected(t, i) {
+        rule(mut v, "r3")
+        v.text_box("locked", "System file: Windows needs it, so it can't be renamed or deleted", .Fill, .Hug, v.style(ui.Style { font: font(12.0), color: .Some(rgb(WEAK)), pad: ui.Insets.xy(10.0, 4.0) }))
+    } else if i != 0 {
+        rule(mut v, "r3")
+        item(mut v, "rename", "Rename…", false, true, .Rename(i))
+        item(mut v, "trash", "Move to Recycle Bin", false, true, .Trash(i))
+        item(mut v, "delete", "Delete…", false, true, .Delete(i))
+    }
+}
+
+fn head(mut v: ui.View<Msg>, name: str, first: bool) {
+    if !first { v.spacer("s-$name", .Fill, .Fixed(10.0)) }
+    text_in(mut v, "h-$name", name, strong(13.0), rgb(WEAK))
+    v.describe_heading()
+}
+fn settings(s: App, mut v: ui.View<Msg>, w: f32) {
+    head(mut v, "Appearance", true)
+    switch_row(mut v, "fun", s.playful, "Playful effects", "Motion and the scan animation. Off: everything holds still", w, .Set(.Playful))
+    switch_row(mut v, "hide", s.hide, "Hide names", "Masks names and paths everywhere, for sharing screenshots", w, .Set(.HideNames))
+    head(mut v, "Snapshots", false)
+    switch_row(mut v, "snap", s.auto_snap, "Save after each scan", "Folder sizes, so Changes can show what grew", w, .Set(.AutoSnap))
+    if s.auto_snap {
+        v.row("keep", ui.Box { h: .Fixed(CTRL_H), align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            label(mut v, "a", "Keep the last", 14.0, TEXT)
+            input(mut v, "n", "Snapshots to keep per folder, 1 to 100", "${s.snap_keep}", "10", .Fixed(52.0), { move x => Msg.SnapKeep(x) })
+            label(mut v, "b", "per folder", 14.0, TEXT)
+        }
+    }
+    head(mut v, "Scan", false)
+    switch_row(mut v, "hidden", s.show_hidden, "Hidden files", "Include hidden files and folders. Changing this rescans", w, .Set(.HiddenFiles))
+    switch_row(mut v, "mft", s.use_mft, "Use the NTFS index", "Whole drives scan fastest. Needs administrator rights", w, .Set(.UseMft))
+    if !s.admin {
+        v.spacer("g", .Fill, .Fixed(10.0))
+        btn(mut v, "admin", "Restart as administrator", .Second, "Whole-drive scans then read the NTFS index directly (fastest)", .Restart)
+    }
+}
+
+/// Shown while something is dragged over the window: what a drop will scan.
+fn drop_overlay(name: str, w: f32, h: f32, mut v: ui.View<Msg>) {
+    v.stack("drop", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, bg: .Some(faded(BASE, 0.92)) }) }) { mut v =>
+        paint_edge(mut v, 16.0, 16.0, w - 32.0, h - 32.0, rgb(ACCENT), 1.5, 20.0)
+        v.col("c", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
+            glyph(mut v, "i", .Tray, 32.0, rgb(ACCENT))
+            label(mut v, "t", if name == "" { "Drop a folder to scan it" } else { "Drop to scan $name" }, 20.0, TEXT)
+            label(mut v, "s", "A dropped file scans the folder it is in", 14.0, WEAK)
+        }
+    }
+}

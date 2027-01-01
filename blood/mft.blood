@@ -1,0 +1,363 @@
+/// Raw NTFS $MFT backend. Reads the volume's file table sequentially (one big read stream instead of millions of
+/// directory calls) and parses records in parallel. Needs an elevated process and a drive root such as `C:\`; any
+/// failure falls back to the directory walker. Layouts: FILE_RECORD_SEGMENT_HEADER, ATTRIBUTE_RECORD_HEADER,
+/// MULTI_SECTOR_HEADER, NTFS_VOLUME_DATA_BUFFER (Microsoft docs).
+namespace spacehunter
+
+const MASK: u64 = 0xFFFF_FFFF_FFFF
+const BLOCK: u64 = 4_194_304
+const ROOT_RECORD: u64 = 5
+
+pub struct Rec {
+    pub num: u64
+    pub seq: u16
+    pub parent: u64
+    pub name: str
+    pub dir: bool
+    /// Junction or symlink (a name-surrogate reparse point); OneDrive placeholders are not links.
+    pub link: bool = false
+    pub has_data: bool = false
+    pub size: u64 = 0
+    pub alloc: u64 = 0
+    pub attrs: u32 = 0
+    pub ctime: i64 = 0
+    pub mtime: i64 = 0
+    pub atime: i64 = 0
+}
+
+/// Extension record holding the start of a fragmented file's $DATA.
+@derive(Copy) pub struct ExtRec { pub base: u64, pub size: u64, pub alloc: u64 }
+
+pub enum Parsed { Base(Rec), Ext(ExtRec), Nothing }
+
+/// Unsupported or inconsistent NTFS metadata, or no access to the volume.
+@derive(Eq, Show) pub struct MftError {}
+
+fn need(b: [u8], at: u64, n: u64) fails { MftError } { if at > b.len() || b.len() - at < n { fail MftError {} } }
+fn u16_at(b: [u8], at: u64) -> u64 fails { MftError } {
+    need(b, at, 2)?
+    le16(b, at).to_u64()
+}
+fn u32_at(b: [u8], at: u64) -> u32 fails { MftError } {
+    need(b, at, 4)?
+    le32(b, at)
+}
+fn u64_at(b: [u8], at: u64) -> u64 fails { MftError } {
+    need(b, at, 8)?
+    le64(b, at)
+}
+
+fn is_file_record(r: [u8]) -> bool { r.len() >= 48 && r[0] == 'F' && r[1] == 'I' && r[2] == 'L' && r[3] == 'E' }
+
+/// Undo the update-sequence protection on each 512-byte stride of a record.
+pub fn fixup(mut rec: [u8]) fails { MftError } {
+    if !is_file_record(rec) { fail MftError {} }
+    let off = u16_at(rec, 4)?
+    let count = u16_at(rec, 6)?
+    if count < 2 || (count - 1) * 512 != rec.len() || off < 8 || off + count * 2 > 510 { fail MftError {} }
+    for s in 1..count {
+        let at = s * 512 - 2
+        // A different marker means a torn write.
+        if rec[at] != rec[off] || rec[at + 1] != rec[off + 1] { fail MftError {} }
+        rec[at] = rec[off + s * 2]
+        rec[at + 1] = rec[off + s * 2 + 1]
+    }
+}
+
+/// One attribute of a record: its type code and where it lies.
+@derive(Copy) struct Attr { kind: u32, at: u64, len: u64 }
+
+fn attributes(rec: [u8]) -> Vec<Attr> fails { MftError } {
+    let used = u32_at(rec, 24)?.to_u64()
+    let at = u16_at(rec, 20)?
+    if used > rec.len() || at < 48 { fail MftError {} }
+    let out: Vec<Attr> = []
+    while at + 8 <= used {
+        let kind = u32_at(rec, at)?
+        if kind == 0xFFFF_FFFF { return out }
+        let len = u32_at(rec, at + 4)?.to_u64()
+        if len < 24 || len % 8 != 0 || at + len > used { fail MftError {} }
+        out.push(Attr { kind, at, len })
+        at += len
+    }
+    fail MftError {}
+}
+
+/// (start, length) of a resident attribute's value inside the record.
+fn resident(rec: [u8], a: Attr) -> (u64, u64) fails { MftError } {
+    let len = u32_at(rec, a.at + 16)?.to_u64()
+    let off = u16_at(rec, a.at + 20)?
+    if off + len > a.len { fail MftError {} }
+    (a.at + off, len)
+}
+
+/// Bytes [logical, logical + len) of the table, stored at `phys` on the volume.
+@derive(Copy, Eq, Show) pub struct Run { pub logical: u64, pub phys: u64, pub len: u64 }
+
+/// Data runs of a non-resident attribute.
+pub fn runs(attr: [u8], cluster: u64) -> Vec<Run> fails { MftError } {
+    let at = u16_at(attr, 32)?
+    let out: Vec<Run> = []
+    let lcn: i64 = 0
+    let logical: u64 = 0
+    while true {
+        need(attr, at, 1)?
+        let h = attr[at].to_u64()
+        if h == 0 { break }
+        let ls = h & 15
+        let os = h >> 4
+        // $MFT itself is never sparse. 7 bytes of clusters is already past any real volume.
+        if ls < 1 || ls > 7 || os < 1 || os > 7 { fail MftError {} }
+        need(attr, at + 1, ls + os)?
+        let len: u64 = 0
+        for k in 0..ls { len |= attr[at + 1 + k].to_u64() << (k * 8) }
+        let delta: i64 = 0
+        for k in 0..os { delta |= attr[at + 1 + ls + k].to_i64() << (k * 8).to_i64() }
+        if attr[at + ls + os] & 0x80 != 0 { delta -= 1 << (os * 8).to_i64() }
+        lcn += delta
+        if lcn < 0 || len > U64_MAX / 2 / cluster || lcn.to_u64() > U64_MAX / 2 / cluster { fail MftError {} }
+        out.push(Run { logical, phys: lcn.to_u64() * cluster, len: len * cluster })
+        logical += len * cluster
+        at += 1 + ls + os
+    }
+    out
+}
+
+pub fn parse_record(rec: [u8], num: u64) -> Parsed fails { MftError } {
+    let flags = u16_at(rec, 22)?
+    if flags & 1 == 0 { return .Nothing } // not in use
+    let base = u64_at(rec, 32)?
+    let r = Rec { num, seq: u16_at(rec, 16)?.to_u16(), parent: 0, name: "", dir: flags & 2 != 0 }
+    let rank: u64 = 0
+    let tag: u32 = 0
+    for a in attributes(rec)? {
+        let non_resident = rec[a.at + 8] != 0
+        if a.kind == 0x10 && base == 0 {
+            let (v, len) = resident(rec, a)?
+            if len < 36 { fail MftError {} }
+            r.ctime = filetime(le64(rec, v).to_i64())
+            r.mtime = filetime(le64(rec, v + 8).to_i64())
+            r.atime = filetime(le64(rec, v + 24).to_i64())
+            r.attrs = le32(rec, v + 32)
+        } else if a.kind == 0x30 && base == 0 {
+            let (v, len) = resident(rec, a)?
+            if len < 66 || len < 66 + rec[v + 64].to_u64() * 2 { fail MftError {} }
+            // Prefer the long Win32 name over POSIX, and POSIX over the DOS 8.3 alias.
+            let k: u64 = match rec[v + 65] {
+                1 | 3 => 3
+                0 => 2
+                _ => 1
+            }
+            if k > rank {
+                let units: Vec<u16> = []
+                for c in 0..rec[v + 64].to_u64() { units.push(le16(rec, v + 66 + c * 2)) }
+                r.name = std.utf16.utf16_to_utf8_lossy(units.view_of())
+                r.parent = le64(rec, v)
+                rank = k
+            }
+        } else if a.kind == 0x80 && rec[a.at + 9] == 0 {
+            // Unnamed $DATA only; alternate streams are not counted.
+            if !non_resident {
+                let (_, len) = resident(rec, a)?
+                r.size = len // stored inside the MFT record
+                r.has_data = true
+            } else if u64_at(rec, a.at + 16)? == 0 {
+                if a.len < 64 { fail MftError {} }
+                r.alloc = le64(rec, a.at + 40)
+                r.size = le64(rec, a.at + 48)
+                // Compressed or sparse: the real on-disk size follows the header.
+                if le16(rec, a.at + 12) & 0x8001 != 0 && a.len >= 72 { r.alloc = le64(rec, a.at + 64) }
+                r.has_data = true
+            }
+        } else if a.kind == 0xC0 && base == 0 && !non_resident {
+            // $REPARSE_POINT: the tag says what kind (same rule as the directory listing).
+            let (v, _) = resident(rec, a)?
+            tag = u32_at(rec, v)?
+        }
+    }
+    if base != 0 { return if r.has_data { .Ext(ExtRec { base, size: r.size, alloc: r.alloc }) } else { .Nothing } }
+    if rank == 0 { return .Nothing }
+    r.link = r.attrs & ATTR_REPARSE != 0 && tag & 0x2000_0000 != 0
+    if r.dir {
+        r.size = 0
+        r.alloc = 0
+    }
+    .Base(r)
+}
+
+fn read_at(h: u64, at: u64, mut buf: [u8]) needs { Win } fails { MftError } {
+    let pos: i64 = 0
+    if Win.seek(h, at.to_i64(), mut pos, 0) == 0 { fail MftError {} }
+    let got: u32 = 0
+    let want = buf.len().to_u32()
+    if Win.read_file(h, mut buf, want, mut got, .None) == 0 || got != want { fail MftError {} }
+}
+
+fn read_table(h: u64, extents: Vec<Run>, logical: u64, mut buf: [u8]) needs { Win } fails { MftError } {
+    let filled: u64 = 0
+    while filled < buf.len() {
+        let o = logical + filled
+        let .Some(k) = extents.find_index({ r => o >= r.logical && o < r.logical + r.len }) else { fail MftError {} }
+        let r = extents[k]
+        let take = std.num.min(r.logical + r.len - o, buf.len() - filled)
+        read_at(h, r.phys + o - r.logical, mut buf[filled..filled + take])?
+        filled += take
+    }
+}
+
+fn pow2(n: u64) -> bool { n != 0 && n & (n - 1) == 0 }
+
+/// The records in `at..end` of a block that starts at byte `logical` of the table.
+pub fn parse_tile(buf: Vec<u8>, move at: u64, end: u64, rs: u64, logical: u64, p: Progress) -> Vec<Parsed> {
+    let out: Vec<Parsed> = []
+    while at < end {
+        let r = buf.view_range(at, at + rs)
+        // Free slots are skipped unread; an in-use record that fails to decode is counted, not silently lost.
+        if is_file_record(r) && r[22] & 1 != 0 {
+            let own = r.to_vec()
+            let x = try {
+                fixup(mut own)?
+                parse_record(own, (logical + at) / rs)?
+            } catch { _ => {
+                let _ = p.errors.fetch_add(1, .Relaxed)
+                Parsed.Nothing
+            } }
+            out.push(x)
+        }
+        at += rs
+    }
+    out
+}
+
+pub fn mft_scan(root: str, opts: ScanOptions, p: Progress) -> Tree needs { Win, std.tasks.Tasks, std.sys.Clock } fails { MftError } {
+    if root.len() != 3 || root.byte(1) != ':' || root.byte(2) != '\\' { fail MftError {} }
+    let h = Win.create_file(wide("\\\\.\\${root[0..2]}"), 0x8000_0000, SHARE_ALL, .None, OPEN_EXISTING, 0x0800_0000, 0)
+    if h == INVALID_HANDLE { fail MftError {} }
+    defer close_handle(h)
+    // A SUBST drive maps to a subfolder; its root must be NTFS record 5.
+    let rh = Win.create_file(wide(root), 0x80, SHARE_ALL, .None, OPEN_EXISTING, BACKUP_SEMANTICS, 0)
+    if rh == INVALID_HANDLE { fail MftError {} }
+    let id = FileInfo {}
+    let known = Win.file_info(rh, mut id)
+    close_handle(rh)
+    if known == 0 || ((id.index_high.to_u64() << 32) | id.index_low.to_u64()) & MASK != ROOT_RECORD { fail MftError {} }
+
+    let info = std.Vec.zeroed_u8(512)
+    let got: u32 = 0
+    // FSCTL_GET_NTFS_VOLUME_DATA
+    if Win.io_control(h, 0x0009_0064, .None, 0, mut info, 512, mut got, .None) == 0 { fail MftError {} }
+    let sector = le32(info, 40).to_u64()
+    let cluster = le32(info, 44).to_u64()
+    let rs = le32(info, 48).to_u64()
+    let length = le64(info, 56)
+    if !pow2(sector) || sector > 65536 || !pow2(cluster) || !pow2(rs) || rs < 1024 || rs > 65536 || length % rs != 0 { fail MftError {} }
+    // Record 0 is $MFT itself; its $DATA runs say where the table lives.
+    let first = std.Vec.zeroed_u8(std.num.max(rs, sector))
+    read_at(h, le64(info, 64) * cluster, mut first)?
+    fixup(mut first[0..rs])?
+    let extents: Vec<Run> = []
+    for a in attributes(first[0..rs])? {
+        if a.kind == 0x80 && first[a.at + 9] == 0 && first[a.at + 8] == 1 { extents = runs(first[a.at..a.at + a.len], cluster)? }
+    }
+    let bases: Vec<Rec> = []
+    let exts: Vec<ExtRec> = []
+    let logical: u64 = 0
+    // shortcut: a block is read, then parsed, not both at once; Windows reads ahead on a sequential handle. Overlap them if elevated scans prove slow.
+    while logical < length {
+        if p.cancelled() { fail MftError {} }
+        let count = std.num.min(length - logical, BLOCK)
+        let buf = std.Vec.zeroed_u8(count)
+        read_table(h, extents, logical, mut buf)?
+        let per = 256 * rs
+        let tiles = (count + per - 1) / per
+        let parts = std.tasks.for_n_bounded(tiles, std.tasks.Tasks.width(), { k => parse_tile(buf, k * per, std.num.min((k + 1) * per, count), rs, logical, p) })
+        for part in move parts {
+            for x in move part {
+                match move x {
+                    .Base(r) => {
+                        if r.dir { let _ = p.dirs.fetch_add(1, .Relaxed) } else {
+                            let _ = p.files.fetch_add(1, .Relaxed)
+                            let _ = p.bytes.fetch_add(r.size, .Relaxed)
+                        }
+                        bases.push(r)
+                    }
+                    .Ext(e) => exts.push(e)
+                    .Nothing => {}
+                }
+            }
+        }
+        logical += count
+    }
+    let t = mft_build(move bases, exts, root, opts, "ntfs-mft", now())?
+    t.errors = p.errors.load(.Relaxed)
+    t
+}
+
+struct MftDir { rec: u64, node: u32, path: str }
+
+pub fn mft_build(move recs: Vec<Rec>, exts: Vec<ExtRec>, root: str, opts: ScanOptions, backend: str, now: i64) -> Tree fails { MftError } {
+    let max: u64 = 0
+    for r in recs { max = std.num.max(max, r.num) }
+    let at: Vec<u32> = Vec.filled(max + 1, NONE)
+    for i in 0..recs.len() { at[recs[i].num] = i.to_u32() }
+    for e in exts {
+        let n = e.base & MASK
+        if n > max || at[n] == NONE { continue }
+        let i = at[n].to_u64()
+        if !recs[i].has_data && !recs[i].dir {
+            recs[i].size = e.size
+            recs[i].alloc = e.alloc
+            recs[i].has_data = true
+        }
+    }
+    if max < ROOT_RECORD || at[ROOT_RECORD] == NONE || !recs[at[ROOT_RECORD].to_u64()].dir { fail MftError {} }
+    let root_i = at[ROOT_RECORD].to_u64()
+    // Children per folder in one flat array (counting sort). Stale parent references (sequence mismatch) are dropped.
+    let parent_of: Vec<u32> = Vec.filled(recs.len(), NONE)
+    let starts: Vec<u32> = Vec.filled(recs.len() + 1, 0)
+    for i in 0..recs.len() {
+        let n = recs[i].parent & MASK
+        if n > max || at[n] == NONE { continue }
+        let q = at[n].to_u64()
+        if q != i && recs[q].dir && recs[q].seq.to_u64() == recs[i].parent >> 48 {
+            parent_of[i] = at[n]
+            starts[q + 1] += 1
+        }
+    }
+    for i in 0..recs.len() { starts[i + 1] += starts[i] }
+    let cur = starts.clone()
+    let kids: Vec<u32> = Vec.filled(starts[recs.len()].to_u64(), 0)
+    for i in 0..recs.len() {
+        if parent_of[i] == NONE { continue }
+        let q = parent_of[i].to_u64()
+        kids[cur[q].to_u64()] = i.to_u32()
+        cur[q] += 1
+    }
+    let t = Tree.new(backend, now)
+    t.nodes.reserve(recs.len())
+    let ids: Map<str, u32> = Map.new()
+    let r0 = recs[root_i]
+    t.nodes.push(Node { name: root.clone(), flags: F_DIR, mtime: r0.mtime, atime: r0.atime, ctime: r0.ctime, attrs: r0.attrs })
+    let filters = opts.has_filters()
+    let stack: Vec<MftDir> = [MftDir { rec: root_i, node: 0, path: root.clone() }]
+    while (try stack.pop()).ok() is .Some(d) {
+        let first = t.nodes.len().to_u32()
+        for k in starts[d.rec]..starts[d.rec + 1] {
+            let c = kids[k.to_u64()].to_u64()
+            let r = recs[c]
+            if !opts.show(r.attrs) || (filters && !opts.keep(d.path, r.name, r.dir)) { continue }
+            let ext = if r.dir { 0 } else { intern(r.name, mut t.exts, mut ids) }
+            if r.dir { stack.push(MftDir { rec: c, node: t.nodes.len().to_u32(), path: if filters { join(d.path, r.name) } else { "" } }) }
+            t.nodes.push(Node {
+                name: r.name.clone(), parent: d.node, ext, size: r.size, alloc: r.alloc, mtime: r.mtime, atime: r.atime, ctime: r.ctime, attrs: r.attrs
+                files: if r.dir || r.link { 0 } else { 1 }
+                flags: if r.link { F_LINK } else if r.dir { F_DIR } else { 0 }
+            })
+        }
+        let n = d.node.to_u64()
+        t.nodes[n].first_child = first
+        t.nodes[n].child_count = t.nodes.len().to_u32() - first
+    }
+    t.aggregate()
+    t
+}

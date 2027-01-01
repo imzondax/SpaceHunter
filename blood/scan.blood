@@ -1,0 +1,253 @@
+/// Scanning: a parallel directory walker that lists one folder level at a time straight into the tree.
+namespace spacehunter
+
+pub struct Progress {
+    pub files: Atomic<u64>
+    pub dirs: Atomic<u64>
+    pub bytes: Atomic<u64>
+    pub errors: Atomic<u64>
+    pub cancel: Atomic<bool>
+}
+
+pub fn Progress.new() -> Progress {
+    Progress { files: Atomic.new(0), dirs: Atomic.new(0), bytes: Atomic.new(0), errors: Atomic.new(0), cancel: Atomic.new(false) }
+}
+pub fn Progress.cancelled(p: Progress) -> bool { p.cancel.load(.Relaxed) }
+/// The counts at this moment.
+@derive(Copy) pub struct Counts { pub files: u64, pub dirs: u64, pub bytes: u64, pub errors: u64 }
+pub fn Progress.counts(p: Progress) -> Counts {
+    Counts { files: p.files.load(.Relaxed), dirs: p.dirs.load(.Relaxed), bytes: p.bytes.load(.Relaxed), errors: p.errors.load(.Relaxed) }
+}
+pub fn Progress.set_cancel(p: Progress, on: bool) { p.cancel.store(on, .Relaxed) }
+pub fn Progress.reset(p: Progress) {
+    p.files.store(0, .Relaxed)
+    p.dirs.store(0, .Relaxed)
+    p.bytes.store(0, .Relaxed)
+    p.errors.store(0, .Relaxed)
+}
+
+pub struct ScanOptions {
+    pub include: Vec<regex.Matcher>
+    pub exclude: Vec<regex.Matcher>
+    /// Try the raw NTFS index first (drive root, administrator).
+    pub use_mft: bool = true
+    /// Include hidden files and folders (on by default).
+    pub hidden: bool = true
+}
+
+@derive(Eq, Show) pub struct BadGlob { pub pattern: str }
+
+/// A glob as a case-insensitive regular expression over "/"-separated text. "*" and "?" also cross folders;
+/// "**/" and "/**/" also match no folder at all.
+fn glob_regex(glob: str) -> str fails { BadGlob } {
+    let g = glob.replace("\\", "/")
+    let out = "(?is)^(?:"
+    let braces: u64 = 0
+    let i: u64 = 0
+    let n = g.len()
+    while i < n {
+        let c = g.byte(i)
+        if c == '*' {
+            let j = i
+            while j < n && g.byte(j) == '*' { j += 1 }
+            let at_start = i == 0 || g.byte(i - 1) == '/'
+            if j - i == 2 && at_start && j < n && g.byte(j) == '/' {
+                out.push("(?:.*/)?")
+                j += 1
+            } else { out.push(".*") }
+            i = j
+            continue
+        }
+        if c == '[' {
+            let j = i + 1
+            let not = j < n && (g.byte(j) == '!' || g.byte(j) == '^')
+            if not { j += 1 }
+            let from = j
+            if j < n && g.byte(j) == ']' { j += 1 }
+            while j < n && g.byte(j) != ']' { j += 1 }
+            if j >= n { fail BadGlob { pattern: glob.clone() } }
+            out.push(if not { "[^" } else { "[" })
+            let set = g[from..j].clone()
+            out.push(set.replace("[", "\\[").replace("]", "\\]").replace("^", "\\^").replace("&", "\\&").replace("~", "\\~"))
+            out.push("]")
+            i = j + 1
+            continue
+        }
+        if c == '?' { out.push(".") }
+        else if c == '{' {
+            braces += 1
+            out.push("(?:")
+        }
+        else if c == '}' {
+            if braces == 0 { fail BadGlob { pattern: glob.clone() } }
+            braces -= 1
+            out.push(")")
+        }
+        else if c == ',' && braces > 0 { out.push("|") }
+        else {
+            // Whole characters: everything up to the next ASCII byte is one literal run.
+            let j = i + 1
+            while j < n && g.byte(j) >= 128 { j += 1 }
+            if ".+()|^$]".contains(g[i..i + (if c < 128 { 1 } else { j - i })]) { out.push("\\") }
+            out.push(g[i..j])
+            i = j
+            continue
+        }
+        i += 1
+    }
+    if braces != 0 { fail BadGlob { pattern: glob.clone() } }
+    out.push(")$")
+    out
+}
+
+fn globs(pats: [str]) -> Vec<regex.Matcher> fails { BadGlob } {
+    let out: Vec<regex.Matcher> = []
+    for raw in pats {
+        let p = raw.trim().clone()
+        if p.is_empty() { continue }
+        let re = glob_regex(p)?
+        out.push(regex.Matcher.compile(re, regex.CompileOptions { budget: .Runtime }) catch { _ => fail BadGlob { pattern: p.clone() } })
+    }
+    out
+}
+
+pub fn ScanOptions.new(include: [str], exclude: [str]) -> ScanOptions fails { BadGlob } {
+    ScanOptions { include: globs(include)?, exclude: globs(exclude)? }
+}
+
+fn glob_hit(pats: Vec<regex.Matcher>, text: str) -> bool {
+    for p in pats { if p.matches(text) { return true } }
+    false
+}
+
+pub fn ScanOptions.has_filters(o: ScanOptions) -> bool { o.include.len() + o.exclude.len() > 0 }
+
+/// False for a hidden entry while hidden files are off. A hidden folder drops with everything inside it.
+pub fn ScanOptions.show(o: ScanOptions, attrs: u32) -> bool { o.hidden || attrs & 2 == 0 }
+
+/// Exclude globs drop files and whole folders; include globs only pick files.
+/// A pattern matches either the entry name or its full path.
+pub fn ScanOptions.keep(o: ScanOptions, dir: str, name: str, is_dir: bool) -> bool {
+    if o.exclude.is_empty() && (is_dir || o.include.is_empty()) { return true }
+    let full = join(dir, name).replace("\\", "/")
+    if glob_hit(o.exclude, name) || glob_hit(o.exclude, full) { return false }
+    is_dir || o.include.is_empty() || glob_hit(o.include, name) || glob_hit(o.include, full)
+}
+
+@derive(Eq, Show) pub enum ScanError { Cancelled, NotAFolder, Os(WinError) }
+
+pub fn ScanError.text(e: ScanError) -> str {
+    match e {
+        .Cancelled => "scan cancelled"
+        .NotAFolder => "not a folder"
+        .Os(w) => w.text()
+    }
+}
+
+/// Picks the fastest way that works for `root`.
+pub fn scan(root: str, opts: ScanOptions, p: Progress) -> Tree needs { Win, std.tasks.Tasks, std.sys.Clock } fails { ScanError } {
+    let full = absolute(root)
+    let timer = std.time.Timer.start()
+    if opts.use_mft {
+        let fast = try mft_scan(full, opts, p)
+        if p.cancelled() { fail .Cancelled }
+        if move fast is .Ok(t) {
+            t.scan_ms = timer.elapsed_ms()
+            return t
+        }
+        p.reset()
+    }
+    let t = walk_tree(full, opts, p)?
+    t.scan_ms = timer.elapsed_ms()
+    t
+}
+
+pub fn now() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000_000 }
+
+/// A folder still to be listed.
+struct Listed { node: u32, path: str }
+struct Listing { entries: Vec<Entry>, ok: bool }
+
+fn list_one(job: Listed, opts: ScanOptions, p: Progress) -> Listing needs { Win } {
+    if p.cancelled() { return Listing { entries: [], ok: true } }
+    let all = enumerate(job.path) catch { _ => {
+        let _ = p.errors.fetch_add(1, .Relaxed)
+        return Listing { entries: [], ok: false }
+    } }
+    if !opts.hidden || opts.has_filters() {
+        all.retain { e => opts.show(e.attrs) && opts.keep(job.path, e.name, e.dir) }
+    }
+    let files: u64 = 0
+    let dirs: u64 = 0
+    let bytes: u64 = 0
+    for e in all {
+        if e.dir { dirs += 1 } else {
+            files += 1
+            bytes += e.size
+        }
+    }
+    let _ = p.files.fetch_add(files, .Relaxed)
+    let _ = p.dirs.fetch_add(dirs, .Relaxed)
+    let _ = p.bytes.fetch_add(bytes, .Relaxed)
+    Listing { entries: all, ok: true }
+}
+
+pub fn walk_tree(root: str, opts: ScanOptions, p: Progress) -> Tree needs { Win, std.tasks.Tasks, std.sys.Clock } fails { ScanError } {
+    let attrs = path_attrs(root)
+    if attrs == NO_ATTRS { fail .Os(last_error()) }
+    if attrs & ATTR_DIR == 0 { fail .NotAFolder }
+    let t = Tree.new("parallel-walk", now())
+    let ids: Map<str, u32> = Map.new()
+    let (ct, at, mt) = folder_times(root)
+    t.nodes.push(Node { name: root.clone(), flags: F_DIR, ctime: ct, atime: at, mtime: mt })
+    let level: Vec<Listed> = [Listed { node: 0, path: root.clone() }]
+    while level.len() > 0 {
+        let lists = std.tasks.par_map_dynamic(level, 4, { job => list_one(job, opts, p) })
+        if p.cancelled() { fail .Cancelled }
+        let next: Vec<Listed> = []
+        let k: u64 = 0
+        for l in move lists {
+            let parent = level[k].node
+            let pi = parent.to_u64()
+            if !l.ok { t.nodes[pi].flags |= F_ERROR }
+            t.nodes[pi].first_child = t.nodes.len().to_u32()
+            t.nodes[pi].child_count = l.entries.len().to_u32()
+            let Listing { entries, .. } = move l
+            for e in move entries {
+                let walkable = e.dir && !e.link
+                if walkable { next.push(Listed { node: t.nodes.len().to_u32(), path: join(level[k].path, e.name) }) }
+                let ext = if walkable { 0 } else { intern(e.name, mut t.exts, mut ids) }
+                t.nodes.push(Node {
+                    parent, ext, size: e.size, alloc: e.alloc, mtime: e.mtime, atime: e.atime, ctime: e.ctime, attrs: e.attrs
+                    files: if e.dir || e.link { 0 } else { 1 }
+                    flags: if e.link { F_LINK } else if e.dir { F_DIR } else { 0 }
+                    name: e.name
+                })
+            }
+            k += 1
+        }
+        level = next
+    }
+    t.errors = p.errors.load(.Relaxed)
+    t.aggregate()
+    t
+}
+
+/// (created, accessed, modified) of a folder; zeros when it can't be opened.
+fn folder_times(path: str) -> (i64, i64, i64) needs { Win } {
+    let h = Win.create_file(wide(path), 0x80, SHARE_ALL, .None, OPEN_EXISTING, BACKUP_SEMANTICS, 0)
+    if h == INVALID_HANDLE { return (0, 0, 0) }
+    defer close_handle(h)
+    let i = FileInfo {}
+    if Win.file_info(h, mut i) == 0 { return (0, 0, 0) }
+    (i.time(0), i.time(2), i.time(4))
+}
+
+pub fn intern(name: str, mut names: Vec<str>, mut ids: Map<str, u32>) -> u32 {
+    let .Some(e) = ext_of(name) else { return 0 }
+    if ids.get_view(e) is .Some(i) { return i }
+    let i = names.len().to_u32()
+    names.push(e.clone())
+    ids.insert(e, i)
+    i
+}

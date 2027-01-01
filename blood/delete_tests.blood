@@ -1,0 +1,77 @@
+namespace spacehunter
+
+// Only stand-in bin folders here: tests never touch the user's real Recycle Bin.
+
+test "the fast move puts a file in the bin with a record Explorer can restore" {
+    provide { std.sys.Host, Win, std.tasks.PoolTasks } {
+        let d = fixture("recycle")?
+        let fake = fixture("recycle-bin")?
+        let bin = "$fake\\S-1-5-21-test"
+        std.sys.Fs.make_dir_all(bin)?
+        let f = "$d\\a\\one.mp4"
+        let r = recycle_into(bin, f, 10_000)?
+        assert !path_exists(f) && std.sys.Fs.read(r)?.len() == 10_000 // moved, not copied or lost
+        assert r.starts_with("$bin\\$$R") && r.ends_with(".mp4") && r.len() == bin.len() + 1 + 8 + 4
+        // The $I record next to it: version 2, size, and the original path for Restore.
+        let b = std.sys.Fs.read(r.replace("$$R", "$$I"))?
+        assert le64(b, 0) == 2 && le64(b, 8) == 10_000 && le32(b, 24).to_u64() * 2 == b.len() - 28
+        let units: Vec<u16> = []
+        for k in 0..(b.len() - 28) / 2 { units.push(le16(b, 28 + k * 2)) }
+        assert from_wide(units.view_of()) == f
+        // A whole folder moves the same way; something already in the bin is refused.
+        let folder = recycle_into(bin, "$d\\a", 10_500)?
+        assert path_exists("$folder\\b\\two.mp4") && !path_exists("$d\\a")
+        assert (try recycle_into(bin, folder, 1)).is_err() && path_exists(folder)
+        std.sys.Fs.remove_tree(fake)?
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "the fast move refuses links and leaves nothing behind when it fails" {
+    provide { std.sys.Host, Win, std.tasks.PoolTasks } {
+        let d = fixture("reclink")?
+        let outside = fixture("reclink-target")?
+        assert run(["cmd", "/C", "mklink", "/J", "$d\\link", outside.clone()])
+        assert (try recycle_into("$d\\no-bin", "$d\\link", 0)).is_err()
+        assert path_exists("$d\\link") && path_exists("$outside\\a\\one.mp4") && !path_exists("$d\\no-bin")
+        // Shell recycling refuses anything but one plain full path, before the Shell sees it.
+        assert (try delete_one("a\\one.mp4", false, false, false)).is_err()
+        assert (try delete_one("$d\\a\\*.mp4", false, false, false)).is_err()
+        assert (try delete_one("$d\\gone.txt", false, false, false)).is_err()
+        delete_one("$d\\link", true, false, true)?
+        assert !path_exists("$d\\link") && path_exists("$outside\\a\\one.mp4")
+        std.sys.Fs.remove_tree(d)?
+        std.sys.Fs.remove_tree(outside)?
+    }
+}
+
+test "permanent delete clears read-only files and keeps what junctions point to" {
+    provide { std.sys.Host, Win, std.tasks.PoolTasks } {
+        let d = fixture("pardel")?
+        let outside = fixture("pardel-target")?
+        assert run(["attrib", "+r", "$d\\a\\b\\three.txt"])
+        assert run(["cmd", "/C", "mklink", "/J", "$d\\a\\link", outside.clone()])
+        remove_tree_parallel(d)?
+        assert !path_exists(d)
+        assert path_exists("$outside\\a\\one.mp4") && path_exists("$outside\\node_modules\\x\\dep.js")
+        std.sys.Fs.remove_tree(outside)?
+    }
+}
+
+test "the bin's used space is the sum of its records" {
+    provide { std.sys.Host, Win } {
+        let d = fixture("binused")?
+        std.sys.Fs.write("$d\\$$IAAAAAA.txt", recycle_info("$d\\x.txt", 1000, 0).into_vec())?
+        std.sys.Fs.write("$d\\$$IBBBBBB", recycle_info("$d\\folder", 500, 0).into_vec())?
+        put("$d\\$$RAAAAAA.txt", 7, 64)? // data files are not counted
+        assert bin_used(d) == .Some(1500)
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
+test "the user's SID is read as text" {
+    let b: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 32, 2, 0, 0]
+    assert sid_text(b) == .Some("S-1-5-32-544")
+    assert sid_text(b[0..12]) == .None
+    provide { Win } { assert (user_sid() ?? "").starts_with("S-1-") }
+}

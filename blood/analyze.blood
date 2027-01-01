@@ -1,0 +1,414 @@
+/// Everything computed from a finished tree: breakdowns, search, duplicates, diffs.
+namespace spacehunter
+
+pub const I64_MAX: i64 = 9_223_372_036_854_775_807
+pub const U64_MAX: u64 = 0xFFFF_FFFF_FFFF_FFFF
+pub const AGE_NAMES: [str; 6] = ["< 1 month", "1-6 months", "6-12 months", "1-2 years", "2-5 years", "> 5 years"]
+pub const AGE_DAYS: [i64; 6] = [30, 182, 365, 730, 1826, 9_223_372_036_854_775_807]
+
+/// (count, bytes) per group.
+@derive(Copy) pub struct Sum { pub count: u64 = 0, pub bytes: u64 = 0 }
+
+fn Sum.add(mut s: Sum, count: u64, bytes: u64) {
+    s.count += count
+    s.bytes += bytes
+}
+
+pub struct Stats {
+    pub categories: Vec<(Category, Sum)>
+    /// (ext id, sum), biggest first.
+    pub exts: Vec<(u32, Sum)>
+    /// One per AGE_NAMES entry, plus "unknown" last.
+    pub age: Vec<Sum>
+    pub owners: Vec<(u32, Sum)>
+    pub top_files: Vec<u32>
+    /// Folders ranked by the files directly inside them.
+    pub top_dirs: Vec<(u32, u64)>
+}
+
+/// A size and the entry it belongs to.
+@derive(Copy) struct Ranked { size: u64, i: u32 }
+
+/// Keeps the `n` largest, largest first.
+fn keep_top(mut v: Vec<Ranked>, r: Ranked, n: u64) {
+    // Once full, most items are smaller than the smallest kept one: skip them at once.
+    if n == 0 || (v.len() == n && !ahead(r, v[n - 1])) { return }
+    v.insert_top_k(r, n, { a, b => ahead(a, b) })
+}
+fn ahead(a: Ranked, b: Ranked) -> bool { a.size > b.size || (a.size == b.size && a.i > b.i) }
+
+/// Totals for everything below `root` (0 = the whole scan).
+pub fn Stats.compute(t: Tree, cats: UserCats, root: u32, m: SizeMode, top: u64, now: i64) -> Stats {
+    let sums: Vec<Sum> = Vec.filled(t.exts.len(), Sum {})
+    let age: Vec<Sum> = Vec.filled(7, Sum {})
+    let by_owner: Map<u32, Sum> = Map.new()
+    let direct: Vec<u64> = Vec.filled(t.nodes.len(), 0)
+    let files: Vec<Ranked> = []
+    let inside = subtree(t, root)
+    for i in 1..t.nodes.len() {
+        let n = t.nodes[i]
+        if n.is_dir() || n.is_deleted() || !is_inside(inside, i) { continue }
+        let b = t.size(i.to_u32(), m)
+        sums[n.ext.to_u64()].add(1, b)
+        let bucket: u64 = 6
+        if n.mtime != 0 {
+            let days = std.num.max(now - n.mtime, 0) / 86_400
+            bucket = 0
+            while bucket < 5 && days >= AGE_DAYS[bucket] { bucket += 1 }
+        }
+        age[bucket].add(1, b)
+        if t.has_owner {
+            let s = by_owner.get(n.owner) ?? Sum {}
+            s.add(1, b)
+            by_owner.insert(n.owner, s)
+        }
+        direct[n.parent.to_u64()] += b
+        keep_top(mut files, Ranked { size: b, i: i.to_u32() }, top)
+    }
+    let dirs: Vec<Ranked> = []
+    for i in 0..direct.len() {
+        if direct[i] > 0 && !t.nodes[i].is_deleted() && is_inside(inside, i) { keep_top(mut dirs, Ranked { size: direct[i], i: i.to_u32() }, top) }
+    }
+    // Categories are sums of extensions: added up per extension here, not looked up per file above.
+    let categories: Vec<(Category, Sum)> = []
+    let exts: Vec<(u32, Sum)> = []
+    for e in 0..sums.len() {
+        let s = sums[e]
+        if s.count == 0 { continue }
+        exts.push((e.to_u32(), s))
+        let c = cats.of(t.exts[e])
+        match categories.find_index({ x => x.0 == c }) {
+            .Some(k) => categories[k].1.add(s.count, s.bytes)
+            .None => categories.push((c, s))
+        }
+    }
+    categories.sort_by { a, b => b.1.bytes.cmp(a.1.bytes) }
+    exts.sort_by { a, b => b.1.bytes.cmp(a.1.bytes) }
+    let owners: Vec<(u32, Sum)> = []
+    for (o, s) in by_owner.entries() { owners.push((o, s)) }
+    owners.sort_by { a, b => b.1.bytes.cmp(a.1.bytes) }
+    Stats { categories, exts, age, owners, top_files: files.map { r => r.i }, top_dirs: dirs.map { r => (r.i, r.size) } }
+}
+
+/// Which entries lie below `root` (itself included), or None for the whole scan. Parents come before their children.
+pub fn subtree(t: Tree, root: u32) -> Option<Vec<bool>> {
+    if root == 0 || root == NONE { return .None }
+    let v: Vec<bool> = Vec.filled(t.nodes.len(), false)
+    v[root.to_u64()] = true
+    for i in root.to_u64() + 1..t.nodes.len() {
+        let p = t.nodes[i].parent
+        v[i] = p != NONE && v[p.to_u64()]
+    }
+    .Some(v)
+}
+
+pub fn is_inside(v: Option<Vec<bool>>, i: u64) -> bool {
+    match v {
+        .Some(s) => s[i]
+        .None => true
+    }
+}
+
+pub struct Query {
+    pub name: Option<regex.Matcher> = .None
+    pub cat: Option<Category> = .None
+    pub ext: Option<u32> = .None
+    /// Only below this folder (0 = everywhere).
+    pub within: u32 = 0
+    pub min: Option<u64> = .None
+    pub max: Option<u64> = .None
+    pub older_days: Option<u64> = .None
+    pub files_only: bool = false
+}
+
+pub fn Query.is_empty(q: Query) -> bool {
+    q.name.is_none() && q.cat.is_none() && q.ext.is_none() && q.min.is_none() && q.max.is_none() && q.older_days.is_none()
+}
+
+fn Query.hit(q: Query, t: Tree, cat_of: Vec<Category>, i: u32, m: SizeMode, now: i64) -> bool {
+    let n = t.nodes[i.to_u64()]
+    if n.is_deleted() || (n.is_dir() && (q.files_only || q.ext.is_some() || q.cat.is_some())) { return false }
+    if q.ext is .Some(e) && n.ext != e { return false }
+    if q.cat is .Some(c) && cat_of[n.ext.to_u64()] != c { return false }
+    let s = t.size(i, m)
+    if q.min is .Some(v) && s < v { return false }
+    if q.max is .Some(v) && s > v { return false }
+    if q.older_days is .Some(d) && (n.mtime == 0 || (std.num.max(now - n.mtime, 0) / 86_400).to_u64() < d) { return false }
+    match q.name {
+        .Some(r) => r.is_match_bytes_at(n.name, 0)
+        .None => true
+    }
+}
+
+const SEARCH_CHUNK: u64 = 16384
+
+/// Matching entries, biggest first, at most `limit`.
+pub fn search(t: Tree, cats: UserCats, q: Query, m: SizeMode, now: i64, limit: u64) -> Vec<u32> needs { std.tasks.Tasks } {
+    let inside = subtree(t, q.within)
+    let cat_of: Vec<Category> = t.exts.map { e => cats.of(e) }
+    let starts: Vec<u64> = []
+    let at: u64 = 1
+    while at < t.nodes.len() {
+        starts.push(at)
+        at += SEARCH_CHUNK
+    }
+    let parts = std.tasks.par_map_dynamic(starts, 1, { from =>
+        let out: Vec<Ranked> = []
+        for i in from..std.num.min(from + SEARCH_CHUNK, t.nodes.len()) {
+            if is_inside(inside, i) && q.hit(t, cat_of, i.to_u32(), m, now) { out.push(Ranked { size: t.size(i.to_u32(), m), i: i.to_u32() }) }
+        }
+        out
+    })
+    let hits: Vec<Ranked> = []
+    for p in parts { for r in p { hits.push(r) } }
+    hits.sort_by { a, b => b.size.cmp(a.size) }
+    hits.truncate(limit)
+    hits.map { r => r.i }
+}
+
+/// Regenerable junk groups. Apps recreate these on demand.
+pub const CLEANUP: [str; 4] = ["Temporary files", "Browser caches", "Error reports and crash dumps", "Developer caches (npm, pip, yarn, cargo)"]
+
+fn has_any(p: str, pats: [str]) -> bool {
+    for x in pats { if p.contains(x) { return true } }
+    false
+}
+
+/// Which CLEANUP group a folder belongs to. `p` is lowercase, '/'-separated, ends with '/'.
+fn cleanup_group(p: str) -> Option<u64> {
+    if has_any(p, ["/appdata/local/temp/", "/windows/temp/"]) || p.starts_with("/tmp/") || p.starts_with("/var/tmp/") { return .Some(0) }
+    if has_any(p, ["/google/chrome/", "/microsoft/edge/", "/mozilla/firefox/", "/bravesoftware/", "/vivaldi/", "/opera software/", "/.cache/google-chrome/", "/.cache/mozilla/", "/.cache/chromium/"]) {
+        for e in ["/cache/", "/code cache/", "/gpucache/", "/cache2/"] { if p.ends_with(e) { return .Some(1) } }
+    }
+    if has_any(p, ["/microsoft/windows/wer/", "/appdata/local/crashdumps/", "/windows/minidump/", "/windows/livekernelreports/"]) { return .Some(2) }
+    if has_any(p, ["/appdata/local/npm-cache/", "/appdata/roaming/npm-cache/", "/appdata/local/pip/cache/", "/appdata/local/yarn/cache/", "/.cargo/registry/cache/", "/.npm/_cacache/", "/.cache/pip/", "/.cache/yarn/"]) { return .Some(3) }
+    .None
+}
+
+struct CleanJob { node: u32, path: str, group: Option<u64> }
+
+/// Files per CLEANUP group, not modified for `min_days`.
+pub fn cleanup(t: Tree, now: i64, min_days: i64) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = [[], [], [], []]
+    let root = std.text.lower(t.nodes[0].name.replace("\\", "/"))
+    while root.ends_with("/") { root = root[0..root.len() - 1].clone() }
+    root.push("/")
+    let stack: Vec<CleanJob> = [CleanJob { node: 0, path: root, group: .None }]
+    while (try stack.pop()).ok() is .Some(job) {
+        let group = if job.group.is_some() { job.group } else { cleanup_group(job.path) }
+        let d = t.nodes[job.node.to_u64()]
+        for c in d.first_child..d.first_child + d.child_count {
+            let n = t.nodes[c.to_u64()]
+            if n.is_deleted() || n.is_link() { continue }
+            if n.is_dir() {
+                stack.push(CleanJob { node: c, path: "${job.path}${std.text.lower(n.name)}/", group })
+                continue
+            }
+            let g = group
+            if g.is_none() && job.path.ends_with("/windows/") && std.text.ascii_lower_str(n.name) == "memory.dmp" { g = .Some(2) }
+            if g is .Some(k) && n.mtime != 0 && now - n.mtime >= min_days * 86_400 { out[k].push(c) }
+        }
+    }
+    out
+}
+
+pub struct DupGroup { pub size: u64, pub files: Vec<u32> }
+
+/// Takes the kept copy (`keep[group]`) out of `items` for every duplicate group whose live copies would all be
+/// deleted, so one copy always stays. Returns how many were spared.
+pub fn spare_one(t: Tree, groups: Vec<DupGroup>, mut items: Vec<u32>, keep: Vec<u32>) -> u64 {
+    let set: Set<u32> = Set.new()
+    for i in items { let _ = set.insert(i) }
+    let spared: Set<u32> = Set.new()
+    for g in 0..groups.len() {
+        let live: u64 = 0
+        let all = true
+        for i in groups[g].files {
+            if t.nodes[i.to_u64()].is_deleted() { continue }
+            live += 1
+            if !set.contains(i) { all = false }
+        }
+        if live > 0 && all { let _ = spared.insert(keep[g]) }
+    }
+    items.retain { i => !spared.contains(i) }
+    spared.len()
+}
+
+const PART: u64 = 4096
+const READ_BUF: u64 = 1_048_576
+
+@derive(Copy) struct Cand { size: u64, node: u32 }
+/// Size plus the 32 hash bytes, as a map key.
+@derive(Copy, Eq, Hash) struct SameKey { size: u64, a: u64, b: u64, c: u64, d: u64 }
+struct Hashed { hash: [u8; 32], id: Option<(u32, u64)> }
+
+/// Size -> first/last 4 KiB hash -> full BLAKE3. Progress counts hashed bytes.
+pub fn find_duplicates(t: Tree, min_size: u64, p: Progress) -> Vec<DupGroup> needs { Win, std.tasks.Tasks } {
+    let all: Vec<Cand> = []
+    for i in 0..t.nodes.len() {
+        let n = t.nodes[i]
+        if !n.is_dir() && !n.is_deleted() && !n.is_link() && n.size >= std.num.max(min_size, 1) && !online_only(n) { all.push(Cand { size: n.size, node: i.to_u32() }) }
+    }
+    all.sort_by { a, b => a.size.cmp(b.size) }
+    let cands: Vec<Cand> = []
+    for i in 0..all.len() {
+        if (i > 0 && all[i - 1].size == all[i].size) || (i + 1 < all.len() && all[i + 1].size == all[i].size) { cands.push(all[i]) }
+    }
+    // The first pass is mostly waiting on file opens (disk and virus scanner), not reading: SSDs answer many at
+    // once. Spinning disks would seek back and forth, so they get one worker per core.
+    let ssd = seek_penalty(t.nodes[0].name) == .Some(false)
+    let groups: Vec<DupGroup> = []
+    let need_full: Vec<Cand> = []
+    for g in hash_stage(t, cands, false, if ssd { 64 } else { std.tasks.Tasks.width() }, p) {
+        // Files up to 2*PART were read whole in the partial stage.
+        if g.size <= 2 * PART { groups.push(g.clone()) }
+        else { for f in g.files { need_full.push(Cand { size: g.size, node: f }) } }
+    }
+    for g in hash_stage(t, need_full, true, std.tasks.Tasks.width(), p) { groups.push(g.clone()) }
+    groups.sort_by { a, b => (b.size * (b.files.len() - 1)).cmp(a.size * (a.files.len() - 1)) }
+    groups
+}
+
+fn hash_stage(t: Tree, items: Vec<Cand>, full: bool, workers: u64, p: Progress) -> Vec<DupGroup> needs { Win, std.tasks.Tasks } {
+    let hashed = std.tasks.for_n_bounded(items.len(), workers, { k => if p.cancelled() { Option.None } else { hash_file(t.path(items[k].node), items[k].size, full, p) } })
+    // Hard links are one file under several names: deleting one frees nothing, so keep the first name only.
+    let seen: Set<(u32, u64)> = Set.new()
+    let at: Map<SameKey, u64> = Map.new()
+    let groups: Vec<DupGroup> = []
+    for k in 0..items.len() {
+        let .Some(h) = hashed[k] else { continue }
+        if h.id is .Some(id) && !seen.insert(id) { continue }
+        let key = SameKey { size: items[k].size, a: le64(h.hash, 0), b: le64(h.hash, 8), c: le64(h.hash, 16), d: le64(h.hash, 24) }
+        match at.get_view(key) {
+            .Some(g) => groups[g].files.push(items[k].node)
+            .None => {
+                at.insert(key, groups.len())
+                groups.push(DupGroup { size: items[k].size, files: [items[k].node] })
+            }
+        }
+    }
+    groups.retain { g => g.files.len() > 1 }
+    groups
+}
+
+/// Online-only (cloud placeholder) or offline files: reading them makes Windows download them first.
+fn online_only(n: Node) -> bool { n.attrs & (0x1000 | 0x4_0000 | 0x40_0000) != 0 }
+
+/// Hash of the whole file (full) or of its first and last PART bytes, plus the file's id: the same for every name
+/// of one file (hard links). None when it can't be read, or is no longer `size` bytes.
+fn hash_file(path: str, size: u64, full: bool, p: Progress) -> Option<Hashed> needs { Win } {
+    let f = Win.create_file(wide(path), 0x8000_0000, SHARE_ALL, .None, OPEN_EXISTING, 0x0800_0000, 0)
+    if f == INVALID_HANDLE { return .None }
+    defer close_handle(f)
+    let info = FileInfo {}
+    let known = Win.file_info(f, mut info) != 0
+    if known && ((info.size_high.to_u64() << 32) | info.size_low.to_u64()) != size { return .None }
+    let id: Option<(u32, u64)> = if known { .Some((info.volume, (info.index_high.to_u64() << 32) | info.index_low.to_u64())) } else { .None }
+    let h = std.hash.Blake3.new()
+    let whole = full || size <= 2 * PART
+    let buf = std.Vec.zeroed_u8(if full { std.num.min(size, READ_BUF) } else { PART })
+    let left = if whole { size } else { PART }
+    let tail = !whole
+    while true {
+        while left > 0 {
+            if p.cancelled() { return .None }
+            let got: u32 = 0
+            let want = std.num.min(left, buf.len()).to_u32()
+            if Win.read_file(f, mut buf, want, mut got, .None) == 0 || got == 0 { return .None }
+            h.update(buf.view_range(0, got.to_u64()))
+            left -= got.to_u64()
+            let _ = p.bytes.fetch_add(got.to_u64(), .Relaxed)
+        }
+        if !tail { break }
+        tail = false
+        left = PART
+        let pos: i64 = 0
+        if Win.seek(f, (size - PART).to_i64(), mut pos, 0) == 0 { return .None }
+    }
+    let _ = p.files.fetch_add(1, .Relaxed)
+    .Some(Hashed { hash: h.finish(), id })
+}
+
+/// Matches a current tree against an older snapshot by path.
+pub struct Diff {
+    pub old: Tree
+    /// Old index for every current node, NONE if it is new.
+    pub matched: Vec<u32>
+    /// Old nodes with no current counterpart (topmost only).
+    pub removed: Vec<u32>
+    /// The snapshot holds folders only (an automatic one): files are not compared, only folder totals.
+    pub dirs_only: bool
+}
+
+pub struct Change {
+    pub node: Option<u32>
+    /// It was in the snapshot too (a file that grew from 0 bytes is not "added").
+    pub existed: bool
+    pub path: str
+    pub old: u64
+    pub new: u64
+}
+
+pub fn Change.delta(c: Change) -> i64 { c.new.to_i64() - c.old.to_i64() }
+pub fn Change.status(c: Change) -> str {
+    if c.node.is_none() { "removed" } else if !c.existed { "added" } else { "changed" }
+}
+
+/// Windows names ignore case: "Photo.JPG" renamed to "photo.jpg" is still the same entry.
+pub fn Diff.new(move old: Tree, new: Tree) -> Diff {
+    let matched: Vec<u32> = Vec.filled(new.nodes.len(), NONE)
+    let removed: Vec<u32> = []
+    matched[0] = 0
+    let stack: Vec<(u32, u32)> = [(0, 0)]
+    while (try stack.pop()).ok() is .Some((o, n)) {
+        let by_name: Map<str, u32> = Map.new()
+        let od = old.nodes[o.to_u64()]
+        for c in od.first_child..od.first_child + od.child_count { by_name.insert(std.text.lower(old.nodes[c.to_u64()].name), c) }
+        let nd = new.nodes[n.to_u64()]
+        for c in nd.first_child..nd.first_child + nd.child_count {
+            let .Some(oc) = by_name.remove(std.text.lower(new.nodes[c.to_u64()].name)) else { continue }
+            matched[c.to_u64()] = oc
+            if new.nodes[c.to_u64()].is_dir() && old.nodes[oc.to_u64()].is_dir() { stack.push((oc, c)) }
+        }
+        for (_, c) in by_name.entries() { removed.push(c) }
+    }
+    let dirs_only = old.nodes.all { n => n.is_dir() }
+    Diff { old: move old, matched, removed, dirs_only }
+}
+
+pub fn Diff.old_size(d: Diff, i: u32, m: SizeMode) -> u64 {
+    let o = d.matched[i.to_u64()]
+    if o == NONE { 0 } else { d.old.size(o, m) }
+}
+
+pub fn Diff.delta(d: Diff, new: Tree, i: u32, m: SizeMode) -> i64 { new.size(i, m).to_i64() - d.old_size(i, m).to_i64() }
+
+/// Biggest changes first. Folders are included, so a change shows at every level.
+pub fn Diff.changes(d: Diff, new: Tree, m: SizeMode, limit: u64) -> Vec<Change> {
+    let cur: Vec<Ranked> = []
+    for i in 0..new.nodes.len() {
+        let n = new.nodes[i]
+        if n.is_deleted() || (d.dirs_only && !n.is_dir()) { continue }
+        let x = d.delta(new, i.to_u32(), m).unsigned_abs()
+        if x > 0 { keep_top(mut cur, Ranked { size: x, i: i.to_u32() }, limit) }
+    }
+    let gone: Vec<Ranked> = []
+    for o in d.removed {
+        let x = d.old.size(o, m)
+        if x > 0 { keep_top(mut gone, Ranked { size: x, i: o }, limit) }
+    }
+    let out: Vec<Change> = []
+    let a: u64 = 0
+    let b: u64 = 0
+    while out.len() < limit && (a < cur.len() || b < gone.len()) {
+        if b == gone.len() || (a < cur.len() && cur[a].size >= gone[b].size) {
+            let n = cur[a].i
+            out.push(Change { node: .Some(n), existed: d.matched[n.to_u64()] != NONE, path: new.path(n), old: d.old_size(n, m), new: new.size(n, m) })
+            a += 1
+        } else {
+            out.push(Change { node: .None, existed: true, path: d.old.path(gone[b].i), old: gone[b].size, new: 0 })
+            b += 1
+        }
+    }
+    out
+}

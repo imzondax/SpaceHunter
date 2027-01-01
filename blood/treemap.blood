@@ -1,0 +1,203 @@
+/// Squarified treemap layout (Bruls, Huizing, van Wijk) and circle packing for the map.
+namespace spacehunter
+
+@derive(Copy, Eq, Show) pub struct Box4 { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+pub fn Box4.has(r: Box4, x: f32, y: f32) -> bool { x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h }
+
+/// An entry (or NONE for a merged group) and its weight.
+@derive(Copy) pub struct Weighted { pub id: u32, pub w: f64 }
+@derive(Copy) pub struct Placed { pub id: u32, pub r: Box4 }
+
+/// Lay out `items`, sorted biggest first, inside `area`.
+pub fn squarify(items: [Weighted], area: Box4) -> Vec<Placed> {
+    let out: Vec<Placed> = []
+    let r = area
+    let total: f64 = 0.0
+    for k in 0..items.len() { total += items[k].w }
+    if total <= 0.0 || r.w <= 0.0 || r.h <= 0.0 { return out }
+    let scale = r.w.to_f64() * r.h.to_f64() / total
+    let i: u64 = 0
+    while i < items.len() {
+        let short = std.num.min<f32>(r.w, r.h).to_f64()
+        if short <= 0.0 { break }
+        // Grow the row while the worst aspect ratio improves.
+        let j = i
+        let sum: f64 = 0.0
+        let best: f64 = 1.0e300
+        while j < items.len() {
+            let s = sum + items[j].w
+            let area_px = s * scale
+            let big = items[i].w * scale
+            let small = items[j].w * scale
+            let worst = std.num.max<f64>(short * short * big / (area_px * area_px), area_px * area_px / (short * short * small))
+            if j > i && worst > best { break }
+            best = worst
+            sum = s
+            j += 1
+        }
+        let thick = (sum * scale / short).to_f32()
+        let off: f32 = 0.0
+        let horizontal = r.w >= r.h // the row is a column on the left
+        for k in i..j {
+            let len = (items[k].w * scale / thick.to_f64()).to_f32()
+            let cell = if horizontal { Box4 { x: r.x, y: r.y + off, w: thick, h: len } } else { Box4 { x: r.x + off, y: r.y, w: len, h: thick } }
+            out.push(Placed { id: items[k].id, r: cell })
+            off += len
+        }
+        if horizontal {
+            r.x += thick
+            r.w -= thick
+        } else {
+            r.y += thick
+            r.h -= thick
+        }
+        i = j
+    }
+    out
+}
+
+@derive(Copy) pub struct Centre { pub x: f64, pub y: f64 }
+
+/// Greedy circle packing: each circle (biggest first) goes to the free spot nearest the centre, tangent to one or two
+/// placed circles. "Nearest" is stretched by `aspect` (width / height), so the cluster fills a wide or tall area.
+pub fn pack(radii: [f64], pad: f64, aspect: f64) -> Vec<Centre> {
+    let out: Vec<Centre> = []
+    for i in 0..radii.len() {
+        if i == 0 {
+            out.push(Centre { x: 0.0, y: 0.0 })
+            continue
+        }
+        let r = radii[i]
+        let cands: Vec<Centre> = []
+        for j in 0..i {
+            let a = out[j]
+            let dj = radii[j] + r + pad
+            for k in 0..16u64 {
+                let t = k.to_f64() * std.f64.TAU / 16.0
+                cands.push(Centre { x: a.x + dj * std.f64.cos(t), y: a.y + dj * std.f64.sin(t) })
+            }
+            for k in 0..j {
+                // Points at distance dj from j and dk from k: touches both.
+                let b = out[k]
+                let dk = radii[k] + r + pad
+                let dx = b.x - a.x
+                let dy = b.y - a.y
+                let d = std.f64.sqrt(dx * dx + dy * dy)
+                if d == 0.0 || d > dj + dk || d < std.f64.abs(dj - dk) { continue }
+                let along = (dj * dj - dk * dk + d * d) / (2.0 * d)
+                let h = std.f64.sqrt(std.num.max<f64>(dj * dj - along * along, 0.0))
+                let mx = a.x + along * dx / d
+                let my = a.y + along * dy / d
+                cands.push(Centre { x: mx - h * dy / d, y: my + h * dx / d })
+                cands.push(Centre { x: mx + h * dy / d, y: my - h * dx / d })
+            }
+        }
+        let best = Centre { x: i.to_f64() * 1000.0, y: 0.0 }
+        let best_d: f64 = 1.0e300
+        for c in cands {
+            let d = c.x * c.x / aspect + c.y * c.y * aspect
+            if d >= best_d { continue }
+            let free = true
+            for k in 0..i {
+                let m = radii[k] + r + pad - 1.0e-6
+                let dx = c.x - out[k].x
+                let dy = c.y - out[k].y
+                if dx * dx + dy * dy < m * m {
+                    free = false
+                    break
+                }
+            }
+            if free {
+                best = c
+                best_d = d
+            }
+        }
+        out.push(best)
+    }
+    out
+}
+
+const MAX_RECTS: u64 = 60_000
+/// Height of the name strip at the top of larger folder tiles.
+pub const HEADER: f32 = 22.0
+/// Levels shown at once; deeper folders are plain tiles to zoom into.
+pub const MAX_DEPTH: u8 = 3
+/// Tiles smaller than this (px², about 24 × 24) are merged into one "N smaller items" tile.
+const MIN_AREA: f64 = 576.0
+
+@derive(Copy) pub struct Tile {
+    /// The entry; for a "smaller items" tile, the folder they are in.
+    pub id: u32
+    pub rect: Box4
+    /// Deepest folder of a collapsed single-folder chain ("steamapps / common / Game"); `id` when there is none.
+    pub chain_end: u32
+    /// Merged "N smaller items": how many (0: an ordinary tile) and their bytes.
+    pub rest: u32 = 0
+    pub rest_bytes: u64 = 0
+    /// Level below the treemap's root: 1 for its children.
+    pub depth: u8
+}
+
+/// Follows a folder down while it holds exactly one non-empty entry and that entry is a folder.
+pub fn chain_end(t: Tree, from: u32, m: SizeMode) -> u32 {
+    let i = from
+    while true {
+        let n = t.nodes[i.to_u64()]
+        let only = NONE
+        for c in n.first_child..n.first_child + n.child_count {
+            if t.nodes[c.to_u64()].is_deleted() || t.size(c, m) == 0 { continue }
+            if only != NONE { return i }
+            only = c
+        }
+        if only == NONE || !t.nodes[only.to_u64()].is_dir() { return i }
+        i = only
+    }
+    i
+}
+
+struct TileJob { i: u32, r: Box4, depth: u8 }
+
+/// Nested layout of `root`'s subtree, at most MAX_DEPTH levels. Parents come before their children.
+/// Entries too small to read are merged per folder; single-folder chains share one tile.
+pub fn treemap(t: Tree, root: u32, area: Box4, m: SizeMode) -> Vec<Tile> {
+    let out: Vec<Tile> = []
+    let stack: Vec<TileJob> = [TileJob { i: root, r: area, depth: 0 }]
+    while (try stack.pop()).ok() is .Some(job) {
+        let px = job.r.w.to_f64() * job.r.h.to_f64()
+        let total = t.size(job.i, m).to_f64()
+        if total <= 0.0 || px <= 0.0 { continue }
+        let per_px = total / px
+        let items: Vec<Weighted> = []
+        let rest: u32 = 0
+        let rest_w: f64 = 0.0
+        let first_small = NONE
+        for c in t.children_sorted(job.i, m) {
+            let w = t.size(c, m).to_f64()
+            if w <= 0.0 { continue }
+            if w / per_px >= MIN_AREA { items.push(Weighted { id: c, w }) } else {
+                if rest == 0 { first_small = c }
+                rest += 1
+                rest_w += w
+            }
+        }
+        // One small entry is shown as itself.
+        if rest > 0 { items.push(Weighted { id: if rest == 1 { first_small } else { NONE }, w: rest_w }) }
+        items.sort_by({ (a: Weighted, b: Weighted) -> std.Ordering => b.w.to_u64().cmp(a.w.to_u64()) })
+        for p in squarify(items.view_of(), job.r) {
+            if p.id == NONE {
+                out.push(Tile { id: job.i, rect: p.r, chain_end: job.i, rest, rest_bytes: rest_w.to_u64(), depth: job.depth + 1 })
+                continue
+            }
+            let dir = t.nodes[p.id.to_u64()].is_dir()
+            let end = if dir { chain_end(t, p.id, m) } else { p.id }
+            out.push(Tile { id: p.id, rect: p.r, chain_end: end, depth: job.depth + 1 })
+            if dir && job.depth + 1 < MAX_DEPTH && p.r.w > 8.0 && p.r.h > 8.0 && out.len() < MAX_RECTS {
+                // Folders big enough get a HEADER strip on top for their name.
+                let top = if p.r.w > 60.0 && p.r.h > 48.0 { HEADER } else { 2.0 }
+                stack.push(TileJob { i: end, r: Box4 { x: p.r.x + 2.0, y: p.r.y + top, w: p.r.w - 4.0, h: p.r.h - top - 2.0 }, depth: job.depth + 1 })
+            }
+        }
+        if out.len() >= MAX_RECTS { break }
+    }
+    out
+}

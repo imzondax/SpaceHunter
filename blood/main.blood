@@ -1,0 +1,122 @@
+/// Superfast storage analyzer. With no --path/--load it opens the GUI.
+namespace spacehunter
+
+/// Superfast storage analyzer. With no --path/--load it opens the GUI.
+@derive(cli.Command) pub struct Cli {
+    @cli.Command(positional: true, help: "Folder or drive to open in the GUI (for Explorer context menus)") open: Option<str>
+    @cli.Command(conflicts: "load", help: "Scan this folder or drive in CLI mode") path: Option<str>
+    @cli.Command(help: "Report on a saved snapshot instead of scanning") load: Option<str>
+    @cli.Command(help: "Output format (default: from --output extension, else text)") format: Option<Format>
+    @cli.Command(short: "o", help: "Write the report here instead of stdout") output: Option<str>
+    @cli.Command(help: "Compare against this snapshot and report size changes") diff: Option<str>
+    @cli.Command(help: "Save the scan as a snapshot file") save: Option<str>
+    @cli.Command(help: "Only count files matching this glob (repeatable), e.g. \"*.mp4\"") include: Vec<str>
+    @cli.Command(help: "Skip files/folders matching this glob (repeatable), e.g. \"node_modules\"") exclude: Vec<str>
+    @cli.Command(default: "20", help: "Rows per list") top: u64
+    @cli.Command(help: "Tree depth in JSON (default 2) and CSV (default unlimited)") depth: Option<u32>
+    @cli.Command(help: "Rank by on-disk (allocated) size instead of logical size") allocated: bool
+    @cli.Command(help: "Do not use the raw NTFS index even when elevated") no_mft: bool
+    @cli.Command(help: "Find duplicate files") dupes: bool
+    @cli.Command(default: "1MB", help: "Smallest file the duplicate finder looks at") dupes_min: str
+    @cli.Command(help: "Search: name regex (case-insensitive)") find: Option<str>
+    @cli.Command(help: "Search: minimum size, e.g. 500MB") min_size: Option<str>
+    @cli.Command(help: "Search: maximum size") max_size: Option<str>
+    @cli.Command(help: "Search: not modified for this many days") older_than: Option<u64>
+}
+
+/// What went wrong, in words for the user.
+@derive(Eq, Show) pub struct Failed { pub text: str }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Win, Shim, ui.WindowHost, ui.desktop.Host.Live, std.tasks.PoolTasks } {
+        cli.run_as("spacehunter", "0.1.0", { (c: Cli) -> u8 =>
+            if c.path.is_none() && c.load.is_none() {
+                run_gui(c.open)
+                return 0
+            }
+            try {
+                run_cli(c)?
+                0
+            } catch { Failed { text } => {
+                std.sys.Stdio.eprintln("error: $text")
+                1
+            } }
+        })
+    }
+}
+
+fn size_arg(v: Option<str>, what: str) -> Option<u64> fails { Failed } {
+    let .Some(s) = v else { return .None }
+    let .Some(n) = parse_size(s) else { fail Failed { text: "bad $what: $s" } }
+    .Some(n)
+}
+
+pub fn load_tree(path: str) -> Tree needs { std.sys.Fs } fails { Failed } {
+    let b = std.sys.Fs.read(path) catch { e => fail Failed { text: "$path: ${io_text(e)}" } }
+    Tree.decode(b) catch { _ => fail Failed { text: "$path: not a snapshot, or damaged" } }
+}
+
+/// Written beside the target and then renamed, so a crash never leaves half a snapshot.
+pub fn save_tree(t: Tree, path: str) needs { std.sys.Fs } fails { Failed } {
+    std.sys.Fs.write("$path.tmp", t.encode().into_vec()) catch { e => fail Failed { text: "$path: ${io_text(e)}" } }
+    std.sys.Fs.rename("$path.tmp", path) catch { e => fail Failed { text: "$path: ${io_text(e)}" } }
+}
+
+fn scan_with_progress(root: str, opts: ScanOptions) -> Tree needs { Win, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+    let p = Progress.new()
+    if !std.sys.Stdio.is_tty(2) { return scan(root, opts, p) catch { e => fail Failed { text: e.text() } } }
+    scope {
+        let job = fork { scan(root, opts, p)? }
+        while !job.is_finished() {
+            std.sys.Clock.sleep(std.time.millis(150))
+            let _ = try std.sys.Stdio.write_err_bytes("\rscanning: ${p.files.load(.Relaxed)} files, ${p.dirs.load(.Relaxed)} folders, ${fmt_size(p.bytes.load(.Relaxed))}   ")
+        }
+        let _ = try std.sys.Stdio.write_err_bytes("\r${" ".repeat(60)}\r")
+        match job.join() {
+            .Ok(t) => t
+            .Err(e) => fail Failed { text: e.text() }
+        }
+    }
+}
+
+fn run_cli(c: Cli) needs { Win, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { Failed } {
+    let mode: SizeMode = if c.allocated { .Allocated } else { .Logical }
+    let tree = if c.load is .Some(p) { load_tree(p)? } else {
+        let opts = ScanOptions.new(c.include, c.exclude) catch { e => fail Failed { text: "bad pattern: ${e.pattern}" } }
+        opts.use_mft = !c.no_mft
+        scan_with_progress(c.path ?? "", opts)?
+    }
+    if c.save is .Some(p) {
+        save_tree(tree, p)?
+        std.sys.Stdio.eprintln("snapshot saved: $p")
+    }
+    let diff: Option<Diff> = .None
+    if c.diff is .Some(p) { diff = .Some(Diff.new(load_tree(p)?, tree)) }
+    let at = now()
+    let q = Query { min: size_arg(c.min_size, "--min-size")?, max: size_arg(c.max_size, "--max-size")?, older_days: c.older_than }
+    if c.find is .Some(r) { q.name = .Some(name_regex(r)?) }
+    let cats = UserCats { list: [] }
+    let search: Option<Vec<u32>> = if q.is_empty() { .None } else { .Some(search(tree, cats, q, mode, at, 10_000)) }
+    let dupes: Option<Vec<DupGroup>> = .None
+    if c.dupes {
+        let .Some(min) = parse_size(c.dupes_min) else { fail Failed { text: "bad --dupes-min" } }
+        dupes = .Some(find_duplicates(tree, min, Progress.new()))
+    }
+    let stats = Stats.compute(tree, cats, 0, mode, c.top, at)
+    let fmt = c.format ?? Format.from_ext(c.output ?? "") ?? Format.Text
+    let r = report(tree, stats, mode, Extras { diff, dupes, search, top: c.top, depth: c.depth ?? 2 })
+    let out = render(fmt, tree, r, c.depth ?? 0xFFFF_FFFF)
+    if c.output is .Some(p) {
+        std.sys.Fs.write(p, out.into_vec()) catch { e => fail Failed { text: "$p: ${io_text(e)}" } }
+        std.sys.Stdio.eprintln("report written: $p")
+    } else {
+        std.sys.Stdio.write_out(out.view_of()) catch { e => fail Failed { text: "stdout: ${io_text(e)}" } }
+    }
+}
+
+pub fn io_text(e: std.sys.IoError) -> str { e.kind.message() }
+
+/// Case-insensitive, as both the command line and the search box want it.
+pub fn name_regex(text: str) -> regex.Matcher fails { Failed } {
+    regex.Matcher.compile("(?i)$text", regex.CompileOptions { budget: .Runtime }) catch { _ => fail Failed { text: "bad name pattern: $text" } }
+}
