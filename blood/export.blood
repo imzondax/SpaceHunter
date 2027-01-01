@@ -17,15 +17,6 @@ pub fn Format.from_ext(path: str) -> Option<Format> {
 @derive(std.Json) pub struct FileRow { pub path: str, pub size: u64, pub allocated: u64, pub modified: str }
 @derive(std.Json) pub struct DupRow { pub size: u64, pub wasted: u64, pub files: Vec<str> }
 @derive(std.Json) pub struct ChangeRow { pub path: str, pub status: str, pub old: u64, pub new: u64, pub delta: i64 }
-@derive(std.Json) pub struct JNode {
-    pub name: str
-    pub size: u64
-    pub allocated: u64
-    pub files: u64
-    pub folders: u64
-    pub modified: str
-    @std.Json(omit_empty: true) pub children: Vec<JNode>
-}
 @derive(std.Json) pub struct Report {
     pub root: str
     pub scanned_at: str
@@ -48,7 +39,6 @@ pub fn Format.from_ext(path: str) -> Option<Format> {
     @std.Json(omit_empty: true) pub changes: Option<Vec<ChangeRow>>
     @std.Json(omit_empty: true) pub duplicates: Option<Vec<DupRow>>
     @std.Json(omit_empty: true) pub search: Option<Vec<FileRow>>
-    pub tree: JNode
 }
 
 pub struct Extras {
@@ -56,19 +46,11 @@ pub struct Extras {
     pub dupes: Option<Vec<DupGroup>>
     pub search: Option<Vec<u32>>
     pub top: u64
-    pub depth: u32
 }
 
 fn file_row(t: Tree, i: u32) -> FileRow needs { std.sys.Clock } {
     let n = t.nodes[i.to_u64()]
     FileRow { path: t.path(i), size: n.size, allocated: n.alloc, modified: fmt_time(n.mtime) }
-}
-
-fn jnode(t: Tree, i: u32, m: SizeMode, depth: u32) -> JNode needs { std.sys.Clock } {
-    let children: Vec<JNode> = []
-    if depth > 0 { for c in t.children_sorted(i, m) { children.push(jnode(t, c, m, depth - 1)) } }
-    let n = t.nodes[i.to_u64()]
-    JNode { name: n.name.clone(), size: n.size, allocated: n.alloc, files: n.files, folders: n.dirs, modified: fmt_time(n.mtime), children }
 }
 
 fn row(name: str, s: Sum) -> Row { Row { name: name.clone(), count: s.count, bytes: s.bytes } }
@@ -111,19 +93,117 @@ pub fn report(t: Tree, s: Stats, m: SizeMode, ex: Extras) -> Report needs { std.
         extensions, age
         owners: s.owners.map { x => row("${x.0}", x.1) }
         top_files, top_folders, changes, duplicates, search
-        tree: jnode(t, 0, m, ex.depth)
     }
 }
 
-pub fn render(f: Format, t: Tree, r: Report, csv_depth: u32) -> std.bytes.Bytes needs { std.sys.Clock } {
+/// Hands the finished report to `emit`, piece by piece. `depth` limits the folder tree in JSON.
+pub fn render<E>(f: Format, t: Tree, r: Report, m: SizeMode, depth: u32, csv_depth: u32, emit: |[u8]| -> () fails E) needs { std.sys.Clock } fails E {
     let o = std.bytes.Bytes.new()
     match f {
-        .Json => o.push_str(std.json.encode_pretty(r))
+        .Json => json<E>(t, r, m, depth, mut o, emit)?
         .Text => text(r, mut o)
-        .Html => html(r, mut o)
+        .Html => html(t, r, m, depth, mut o)
         .Csv => csv(t, csv_depth, mut o)
     }
-    o
+    emit(o.view_of())?
+}
+
+pub fn write_report(path: str, f: Format, t: Tree, r: Report, m: SizeMode, depth: u32, csv_depth: u32) needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    render<std.sys.IoError>(f, t, r, m, depth, csv_depth, { b => std.sys.Fs.write_all(fd, b)? })?
+}
+
+/// A folder whose contents are being written, and how many of them are done.
+struct JsonLevel { kids: Vec<u32>, done: u64 }
+
+/// Formatted times by minute: asking Windows for the time zone of every entry took most of the export.
+const TIME_SLOTS: u64 = 65536
+struct TimeSlot { minute: i64 = -1, text: str = "" }
+
+fn push_time(mut slots: Vec<TimeSlot>, t: i64, mut o: std.bytes.Bytes) needs { std.sys.Clock } {
+    // 0 and times out of range have no minute of their own.
+    if t == 0 || t > 9_000_000_000 || t < -9_000_000_000 {
+        o.push_str(fmt_time(t))
+        return
+    }
+    let minute = (t + 9_000_000_000) / 60 // never negative, so times before 1970 round the same way
+    let k = minute.to_u64() % TIME_SLOTS
+    if slots[k].minute != minute { slots[k] = TimeSlot { minute, text: fmt_time(t) } }
+    o.push_str(slots[k].text)
+}
+
+/// Everything of an entry but its closing brace. `nl` starts a new line at the indent of its fields.
+fn json_open(t: Tree, i: u32, kids: Vec<u32>, nl: str, mut slots: Vec<TimeSlot>, mut o: std.bytes.Bytes) needs { std.sys.Clock } {
+    let n = t.nodes[i.to_u64()]
+    o.push_str("{")
+    o.push_str(nl)
+    o.push_str("\"name\": ")
+    std.json.push_str(mut o, n.name)
+    json_num(nl, "size", n.size, mut o)
+    json_num(nl, "allocated", n.alloc, mut o)
+    json_num(nl, "files", n.files, mut o)
+    json_num(nl, "folders", n.dirs, mut o)
+    o.push_str(",")
+    o.push_str(nl)
+    o.push_str("\"modified\": \"")
+    push_time(mut slots, n.mtime, mut o)
+    o.push_str("\"")
+    if !kids.is_empty() {
+        o.push_str(",")
+        o.push_str(nl)
+        o.push_str("\"children\": [")
+    }
+}
+
+fn json_num(nl: str, name: str, v: u64, mut o: std.bytes.Bytes) {
+    o.push_str(",")
+    o.push_str(nl)
+    o.push_str("\"")
+    o.push_str(name)
+    o.push_str("\": ")
+    o.push_u64(v)
+}
+
+/// The folder tree goes straight from the scan to `emit`: a whole drive is too big to hold as text, and std.json
+/// drops the indentation above 64 MiB.
+fn json<E>(t: Tree, r: Report, m: SizeMode, depth: u32, mut o: std.bytes.Bytes, emit: |[u8]| -> () fails E) needs { std.sys.Clock } fails E {
+    let head = std.json.encode_pretty_with(r, std.json.PrettyOptions { max_output: U64_MAX })
+    o.push_str(head[0..head.len() - 2]) // without the closing "\n}"
+    o.push_str(",\n  \"tree\": ")
+    let top: Vec<u32> = if depth > 0 { t.children_sorted(0, m) } else { [] }
+    let slots: Vec<TimeSlot> = []
+    for _ in 0..TIME_SLOTS { slots.push(TimeSlot {}) }
+    let nl: Vec<str> = ["\n", "\n  ", "\n    "] // by indent / 2
+    json_open(t, 0, top, nl[2], mut slots, mut o)
+    let stack: Vec<JsonLevel> = [JsonLevel { kids: top, done: 0 }]
+    while stack.len() > 0 {
+        let d = stack.len()
+        let k = stack[d - 1].done
+        if k == stack[d - 1].kids.len() {
+            if k > 0 {
+                o.push_str(nl[2 * d])
+                o.push_str("]")
+            }
+            o.push_str(nl[2 * d - 1])
+            o.push_str("}")
+            let _ = try stack.pop()
+            continue
+        }
+        let i = stack[d - 1].kids[k]
+        stack[d - 1].done += 1
+        while nl.len() <= 2 * d + 2 { nl.push("\n${" ".repeat(2 * nl.len())}") }
+        if k > 0 { o.push_str(",") }
+        o.push_str(nl[2 * d + 1])
+        let kids: Vec<u32> = if d < depth.to_u64() { t.children_sorted(i, m) } else { [] }
+        json_open(t, i, kids, nl[2 * d + 2], mut slots, mut o)
+        stack.push(JsonLevel { kids, done: 0 })
+        if o.len() >= 65536 {
+            emit(o.view_of())?
+            o.clear()
+        }
+    }
+    o.push_str("\n}")
 }
 
 fn padl(s: str, n: u64) -> str { "${" ".repeat(sat_sub(n, s.len()))}$s" }
@@ -213,7 +293,7 @@ fn html_files(mut h: std.bytes.Bytes, title: str, rows: Vec<FileRow>) {
 
 const CSS: str = "body{font:14px system-ui,sans-serif;margin:24px;background:#111418;color:#e4e6ea}h1{font-size:22px}h2{font-size:16px;margin-top:28px}table{border-collapse:collapse;width:100%}td,th{padding:3px 8px;border-bottom:1px solid #2a2f36;text-align:left}.n{text-align:right;white-space:nowrap}.b{width:30%}.b div{height:10px;background:#4c8dde;border-radius:2px}.cards{display:flex;gap:12px;flex-wrap:wrap}.card{background:#1b2027;padding:10px 14px;border-radius:6px}.card b{display:block;font-size:18px}.up{color:#e06c6c}.down{color:#6cc28a}"
 
-fn html(r: Report, mut h: std.bytes.Bytes) {
+fn html(t: Tree, r: Report, m: SizeMode, depth: u32, mut h: std.bytes.Bytes) {
     h.push_str("<!DOCTYPE html><html><head><meta charset=utf-8><title>SpaceHunter: ${esc(r.root)}</title><style>")
     h.push_str(CSS)
     h.push_str("</style></head><body>")
@@ -221,7 +301,8 @@ fn html(r: Report, mut h: std.bytes.Bytes) {
     let cards: Vec<(str, str)> = [("Size", fmt_size(r.total_size)), ("On disk", fmt_size(r.total_allocated)), ("Slack", fmt_size(r.wasted)), ("Files", "${r.files}"), ("Folders", "${r.folders}"), ("Max depth", "${r.max_depth}")]
     for (k, v) in cards { h.push_str("<div class=card>$k<b>$v</b></div>") }
     h.push_str("</div>")
-    html_bars(mut h, "Top-level contents", r.tree.children.map { c => Row { name: c.name.clone(), count: c.files, bytes: c.size } })
+    let top: Vec<u32> = if depth > 0 { t.children_sorted(0, m) } else { [] }
+    html_bars(mut h, "Top-level contents", top.map { i => Row { name: t.nodes[i.to_u64()].name.clone(), count: t.nodes[i.to_u64()].files, bytes: t.nodes[i.to_u64()].size } })
     html_bars(mut h, "Categories", r.categories)
     html_bars(mut h, "File age (modified)", r.age)
     html_bars(mut h, "Extensions", r.extensions)

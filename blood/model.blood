@@ -245,59 +245,95 @@ pub fn le16(b: [u8], at: u64) -> u16 { b[at].to_u16() | (b[at + 1].to_u16() << 8
 pub fn le32(b: [u8], at: u64) -> u32 { le16(b, at).to_u32() | (le16(b, at + 2).to_u32() << 16) }
 pub fn le64(b: [u8], at: u64) -> u64 { le32(b, at).to_u64() | (le32(b, at + 4).to_u64() << 32) }
 
-priv struct Reader { at: u64 = 0 }
+/// Snapshots are read in pieces of this size: the whole file in memory would double what loading needs.
+const SNAP_CHUNK: u64 = 1 << 20
+/// More than any one entry takes (a path is at most 32,767 characters).
+const SNAP_ENTRY: u64 = 1 << 18
 
-priv fn Reader.take(mut r: Reader, b: [u8], n: u64) -> u64 fails { BadSnapshot } {
-    if n > b.len() - r.at { fail BadSnapshot {} }
+/// `left`: bytes not yet in `buf`.
+priv struct Reader { buf: std.bytes.Bytes, left: u64, at: u64 = 0 }
+
+/// Makes sure the next entry is in `buf` whole.
+priv fn Reader.top_up<E>(mut r: Reader, fill: |mut std.bytes.Bytes| -> u64 fails E) fails E {
+    if r.left == 0 || r.buf.len() - r.at >= SNAP_ENTRY { return }
+    r.buf.consume(r.at)
+    r.at = 0
+    while r.left > 0 && r.buf.len() < SNAP_CHUNK {
+        let n = fill(mut r.buf)?
+        r.left = if n == 0 { 0 } else { sat_sub(r.left, n) }
+    }
+}
+priv fn Reader.take(mut r: Reader, n: u64) -> u64 fails { BadSnapshot } {
+    if n > r.buf.len() - r.at { fail BadSnapshot {} }
     let at = r.at
     r.at += n
     at
 }
-priv fn Reader.u32(mut r: Reader, b: [u8]) -> u32 fails { BadSnapshot } { le32(b, r.take(b, 4)?) }
-priv fn Reader.u64(mut r: Reader, b: [u8]) -> u64 fails { BadSnapshot } { le64(b, r.take(b, 8)?) }
-priv fn Reader.str(mut r: Reader, b: [u8]) -> str fails { BadSnapshot } {
-    let n = r.u64(b)?
-    let at = r.take(b, n)?
-    std.bytes.to_str(b[at..at + n]) catch { _ => fail BadSnapshot {} }
+priv fn Reader.u32(mut r: Reader) -> u32 fails { BadSnapshot } {
+    let at = r.take(4)?
+    le32(r.buf.view_of(), at)
+}
+priv fn Reader.u64(mut r: Reader) -> u64 fails { BadSnapshot } {
+    let at = r.take(8)?
+    le64(r.buf.view_of(), at)
+}
+priv fn Reader.str(mut r: Reader) -> str fails { BadSnapshot } {
+    let n = r.u64()?
+    let at = r.take(n)?
+    std.bytes.to_str(r.buf.view_range(at, at + n)) catch { _ => fail BadSnapshot {} }
 }
 
 pub fn Tree.decode(b: [u8]) -> Tree fails { BadSnapshot } {
-    let r = Reader {}
-    let version = r.u32(b)?
-    let count = r.u64(b)?
+    Tree.decode_from<BadSnapshot>(b.len(), { into => {
+        into.push_bytes(b)
+        b.len()
+    } })?
+}
+
+/// Decodes a snapshot of `size` bytes. `fill` appends the next bytes and says how many; 0 = no more.
+pub fn Tree.decode_from<E>(size: u64, fill: |mut std.bytes.Bytes| -> u64 fails E) -> Tree fails { BadSnapshot, E } {
+    let r = Reader { buf: std.bytes.Bytes.new(), left: size }
+    r.top_up<E>(fill)?
+    let version = r.u32()?
+    let count = r.u64()?
     // Every node takes at least 89 bytes: a wild count in a damaged file must not reserve wild memory.
-    if version != SNAPSHOT_VERSION || count == 0 || count > b.len() / 89 { fail BadSnapshot {} }
+    if version != SNAPSHOT_VERSION || count == 0 || count > size / 89 { fail BadSnapshot {} }
     let nodes: Vec<Node> = Vec.with_capacity(count)
     for _ in 0..count {
-        let name = r.str(b)?
-        let parent = r.u32(b)?
-        let first_child = r.u32(b)?
-        let child_count = r.u32(b)?
-        let size = r.u64(b)?
-        let alloc = r.u64(b)?
-        let files = r.u64(b)?
-        let dirs = r.u64(b)?
-        let depth = r.u32(b)?
-        let ext = r.u32(b)?
-        let at = r.take(b, 1)?
-        let flags = b[at]
-        let mtime = r.u64(b)?.to_i64()
-        let atime = r.u64(b)?.to_i64()
-        let ctime = r.u64(b)?.to_i64()
-        let attrs = r.u32(b)?
-        let owner = r.u32(b)?
+        r.top_up<E>(fill)?
+        let name = r.str()?
+        let parent = r.u32()?
+        let first_child = r.u32()?
+        let child_count = r.u32()?
+        let size = r.u64()?
+        let alloc = r.u64()?
+        let files = r.u64()?
+        let dirs = r.u64()?
+        let depth = r.u32()?
+        let ext = r.u32()?
+        let at = r.take(1)?
+        let flags = r.buf.view_of()[at]
+        let mtime = r.u64()?.to_i64()
+        let atime = r.u64()?.to_i64()
+        let ctime = r.u64()?.to_i64()
+        let attrs = r.u32()?
+        let owner = r.u32()?
         nodes.push(Node { name, parent, first_child, child_count, size, alloc, files, dirs, depth, ext, flags, mtime, atime, ctime, attrs, owner })
     }
-    let n_exts = r.u64(b)?
-    if n_exts > b.len() / 8 { fail BadSnapshot {} }
+    let n_exts = r.u64()?
+    if n_exts > size / 8 { fail BadSnapshot {} }
     let exts: Vec<str> = []
-    for _ in 0..n_exts { exts.push(r.str(b)?) }
-    let scanned_at = r.u64(b)?.to_i64()
-    let scan_ms = r.u64(b)?
-    let errors = r.u64(b)?
-    let backend = r.str(b)?
-    let at = r.take(b, 1)?
-    let has_owner = b[at] != 0
+    for _ in 0..n_exts {
+        r.top_up<E>(fill)?
+        exts.push(r.str()?)
+    }
+    r.top_up<E>(fill)?
+    let scanned_at = r.u64()?.to_i64()
+    let scan_ms = r.u64()?
+    let errors = r.u64()?
+    let backend = r.str()?
+    let at = r.take(1)?
+    let has_owner = r.buf.view_of()[at] != 0
     // A damaged file can still decode: every index must stay inside the list, or drawing it would crash.
     for i in 0..nodes.len() {
         let n = nodes[i]

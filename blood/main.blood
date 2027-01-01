@@ -52,8 +52,16 @@ fn size_arg(v: Option<str>, what: str) -> Option<u64> fails { Failed } {
 }
 
 pub fn load_tree(path: str) -> Tree needs { std.sys.Fs } fails { Failed } {
-    let b = std.sys.Fs.read(path) catch { e => fail Failed { text: "$path: ${io_text(e)}" } }
-    Tree.decode(b) catch { _ => fail Failed { text: "$path: not a snapshot, or damaged" } }
+    try { read_tree(path)? } catch {
+        BadSnapshot {} => fail Failed { text: "$path: not a snapshot, or damaged" }
+        std.sys.IoError { path: _, kind } => fail Failed { text: "$path: ${kind.message()}" }
+    }
+}
+
+fn read_tree(path: str) -> Tree needs { std.sys.Fs } fails { BadSnapshot, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    Tree.decode_from<std.sys.IoError>(std.sys.Fs.size(fd)?, { into => std.sys.Fs.read_some(fd, mut into)? })?
 }
 
 /// Written beside the target and then renamed, so a crash never leaves half a snapshot.
@@ -104,13 +112,14 @@ fn run_cli(c: Cli) needs { Win, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, s
     }
     let stats = Stats.compute(tree, cats, 0, mode, c.top, at)
     let fmt = c.format ?? Format.from_ext(c.output ?? "") ?? Format.Text
-    let r = report(tree, stats, mode, Extras { diff, dupes, search, top: c.top, depth: c.depth ?? 2 })
-    let out = render(fmt, tree, r, c.depth ?? 0xFFFF_FFFF)
+    let r = report(tree, stats, mode, Extras { diff, dupes, search, top: c.top })
+    let depth = c.depth ?? 2
+    let csv_depth = c.depth ?? 0xFFFF_FFFF
     if c.output is .Some(p) {
-        std.sys.Fs.write(p, out.into_vec()) catch { e => fail Failed { text: "$p: ${io_text(e)}" } }
+        write_report(p, fmt, tree, r, mode, depth, csv_depth) catch { e => fail Failed { text: "$p: ${io_text(e)}" } }
         std.sys.Stdio.eprintln("report written: $p")
     } else {
-        std.sys.Stdio.write_out(out.view_of()) catch { e => fail Failed { text: "stdout: ${io_text(e)}" } }
+        render<std.sys.IoError>(fmt, tree, r, mode, depth, csv_depth, { b => std.sys.Stdio.write_out(b)? }) catch { e => fail Failed { text: "stdout: ${io_text(e)}" } }
     }
 }
 

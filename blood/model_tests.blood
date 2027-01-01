@@ -53,3 +53,35 @@ test "snapshots survive a round trip and damaged ones are refused" {
     let bad2 = u.encode()
     assert (try Tree.decode(bad2.view_of())).is_err()
 }
+
+test "json streams the tree, indented and cut at the depth" {
+    provide { std.sys.Host } {
+        let t = small_tree()
+        t.nodes[2].name = "q\"\\.txt"
+        let r = report(t, Stats.compute(t, UserCats { list: [] }, 0, .Logical, 1, 5), .Logical, Extras { diff: .None, dupes: .None, search: .None, top: 1 })
+        let all = std.bytes.Bytes.new()
+        render<std.sys.IoError>(.Json, t, r, .Logical, 1, 0, { b => all.push_bytes(b) })
+        let at = fmt_time(0)
+        let text = std.text.from_utf8_lossy(all.view_of())
+        assert text.starts_with("{\n  \"root\": ")
+        assert text.ends_with("],\n  \"tree\": {\n    \"name\": \"C:\\\\x\",\n    \"size\": 110,\n    \"allocated\": 8192,\n    \"files\": 2,\n    \"folders\": 1,\n    \"modified\": \"$at\",\n    \"children\": [\n      {\n        \"name\": \"a\",\n        \"size\": 100,\n        \"allocated\": 4096,\n        \"files\": 1,\n        \"folders\": 0,\n        \"modified\": \"$at\"\n      },\n      {\n        \"name\": \"q\\\"\\\\.txt\",\n        \"size\": 10,\n        \"allocated\": 4096,\n        \"files\": 1,\n        \"folders\": 0,\n        \"modified\": \"$at\"\n      }\n    ]\n  }\n}")
+    }
+}
+
+test "a snapshot read in many pieces is the same tree" {
+    let t = Tree.new("test", 5)
+    let n: u64 = 30_000
+    t.nodes.push(Node { name: "C:\\x", first_child: 1, child_count: n.to_u32(), flags: F_DIR })
+    for i in 0..n { t.nodes.push(Node { name: "file number $i.txt", parent: 0, size: i, files: 1 }) }
+    let b = t.encode()
+    assert b.len() > 2 * SNAP_CHUNK
+    let at: u64 = 0
+    let back = Tree.decode_from<BadSnapshot>(b.len(), { into => {
+        let k = std.num.min(b.len() - at, 70_001)
+        into.push_bytes(b.view_range(at, at + k))
+        at += k
+        k
+    } })?
+    let again = back.encode()
+    assert again.view_of() == b.view_of()
+}

@@ -10,9 +10,11 @@ Written in [Blood](https://github.com/anomalyco/blood).
 
 ## Try the preview
 
-1. Download `spacehunter.exe` from [Releases](../../releases).
-2. Start it. There is nothing to install.
+1. Download the setup file from [Releases](../../releases) and run it. It installs for you only and needs no administrator rights.
+2. Start SpaceHunter from the Start menu.
 3. Click a drive, then **Scan**.
+
+Rather not install? `spacehunter.exe` on the same page runs on its own.
 
 The app is not signed, so Windows may warn you the first time.
 
@@ -29,3 +31,5 @@ cd blood
 blood build --release -o spacehunter.exe
 blood test
 ```
+
+For the installer, install [Inno Setup 6](https://jrsoftware.org/isinfo.php) and run `ISCC installer.iss` in `blood`.

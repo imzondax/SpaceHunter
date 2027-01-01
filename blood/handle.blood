@@ -381,13 +381,13 @@ fn export_report(mut s: App, t: Tree, f: Format) needs { ui.desktop.Host, std.sy
     let ext = match f { .Html => "html", .Json => "json", .Csv => "csv", .Text => "txt" }
     let .Some(p) = pick_save(mut s, "spacehunter-report.$ext", ext) else { return }
     let stats = Stats.compute(t, s.cats, 0, s.mode, 1000, s.now) // the report covers the whole scan, not the open folder
-    let ex = Extras { diff: std.mem.replace(mut s.diff, .None), dupes: .None, search: .None, top: 100, depth: 3 }
+    let ex = Extras { diff: std.mem.replace(mut s.diff, .None), dupes: .None, search: .None, top: 100 }
     if s.dups.len() > 0 { ex.dupes = .Some(s.dups.clone()) }
     if s.results.len() > 0 { ex.search = .Some(s.results.clone()) }
-    let out = render(f, t, report(t, stats, s.mode, ex), 0xFFFF_FFFF)
+    let r = report(t, stats, s.mode, ex)
     s.diff = std.mem.replace(mut ex.diff, .None)
     s.status = "Exported $p"
-    std.sys.Fs.write(p, out.into_vec()) catch { e => s.status = "Export failed: ${io_text(e)}" }
+    write_report(p, f, t, r, s.mode, 3, 0xFFFF_FFFF) catch { e => s.status = "Export failed: ${io_text(e)}" }
 }
 
 // ---------- scanning and moving about ----------
