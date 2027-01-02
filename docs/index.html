@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SpaceHunter: free disk space analyzer for Windows 10 and 11</title>
+<meta name="description" content="See what is filling your Windows drives. SpaceHunter is a free, fast disk space analyzer with a treemap, file search, duplicate finder and clean-up.">
+<link rel="canonical" href="https://imzondax.github.io/SpaceHunter/">
+<meta name="theme-color" content="#0e0e0f">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="SpaceHunter">
+<meta property="og:url" content="https://imzondax.github.io/SpaceHunter/">
+<meta property="og:title" content="SpaceHunter: free disk space analyzer for Windows">
+<meta property="og:description" content="Scans 3.2 million files and folders in about 8 seconds. Find big files and duplicates, and clean up.">
+<meta property="og:image" content="https://imzondax.github.io/SpaceHunter/images/social.png">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta property="og:image:alt" content="SpaceHunter showing folders as circles, sized by how much space they use">
+<meta name="twitter:card" content="summary_large_image">
+<script type="application/ld+json">
+{"@context":"https://schema.org","@type":"SoftwareApplication","name":"SpaceHunter","description":"Free disk space analyzer for Windows with a treemap, file search, duplicate finder and clean-up.","url":"https://imzondax.github.io/SpaceHunter/","image":"https://imzondax.github.io/SpaceHunter/images/social.png","screenshot":["https://imzondax.github.io/SpaceHunter/images/map.webp","https://imzondax.github.io/SpaceHunter/images/treemap.webp","https://imzondax.github.io/SpaceHunter/images/duplicates.webp"],"downloadUrl":"https://github.com/imzondax/SpaceHunter/releases/latest","softwareVersion":"0.1.0","applicationCategory":"UtilitiesApplication","operatingSystem":"Windows 10, Windows 11","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"}}
+</script>
+<link rel="icon" href="icon.png" type="image/png">
+<link rel="preload" as="image" href="images/map.webp" fetchpriority="high">
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+<nav class="bar wrap" aria-label="Main"><a class="name" href="./"><img src="icon.png" width="28" height="28" alt="">SpaceHunter</a><a href="#speed">Speed</a><a class="keep" href="preview.html">Preview</a><a href="#questions">Questions</a><a href="https://github.com/imzondax/SpaceHunter">GitHub</a></nav>
+<main>
+<section class="hero wrap">
+  <h1>See what is filling your drives</h1>
+  <p>SpaceHunter is a free disk space analyzer for Windows. Scan a drive, spot the big folders, find duplicates and clean up.</p>
+  <div class="get">
+    <a class="button" id="download" href="https://github.com/imzondax/SpaceHunter/releases/latest">Download for Windows</a>
+    <a class="button quiet" href="preview.html">See every screen</a>
+  </div>
+  <p class="meta"><span id="version">Version 0.1.0</span> for 64-bit Windows 10 and 11<span id="count" hidden> · <strong id="number"></strong> <span id="word">downloads</span>, updates included</span></p>
+  <img class="shot" src="images/map.webp" width="1400" height="860" fetchpriority="high" alt="A scanned folder in SpaceHunter: a list of folders with sizes, and a map where each folder is a circle sized by the space it uses">
+</section>
+
+<section class="wrap" id="speed">
+  <div class="head">
+    <h2>A full drive in seconds, a search in milliseconds</h2>
+    <p class="soft">Measured on a C: drive with 3.2 million files and folders. After the scan, searches and quick duplicate hunts run in memory.</p>
+  </div>
+  <div class="grid three">
+    <div class="tile"><span class="num" style="color:var(--mint)">8.0 s</span><h3>Scan the whole drive</h3><p class="soft">741 GB on an NVMe SSD, without administrator rights.</p></div>
+    <div class="tile"><span class="num" style="color:var(--yellow)">11 ms</span><h3>Search by name</h3><p class="soft">All 3.2 million names. Searching by size and age took 6 ms.</p></div>
+    <div class="tile"><span class="num" style="color:var(--orange)">14 ms</span><h3>List likely duplicates</h3><p class="soft">Files over 1 MB with the same name and size: 3,275 groups.</p></div>
+  </div>
+  <div class="tile race">
+    <div class="top"><div><h3>Adding up C:\Windows</h3><span class="soft">About 420,000 files and folders. Shorter is better.</span></div><button class="button quiet" id="race" hidden>Race in real time</button></div>
+    <div class="lane us" style="--s:2.9"><span>SpaceHunter</span><div class="track"><i></i></div><b>2.9 s</b></div>
+    <div class="lane" style="--s:13.2"><span>robocopy /L</span><div class="track"><i></i></div><b>13.2 s</b></div>
+    <div class="lane" style="--s:29.9"><span>dir /s</span><div class="track"><i></i></div><b>29.9 s</b></div>
+    <div class="lane" style="--s:50"><span>PowerShell Get-ChildItem</span><div class="track"><i></i></div><b>50.0 s</b></div>
+  </div>
+  <div class="grid two" style="margin-top:16px">
+    <div class="tile"><h3>Compare every file's contents</h3><p class="soft">Scanning C:\Windows and comparing the contents of files over 1 MB took 7.6 s. Doing it again took 3.7 s, because finished work is saved.</p></div>
+    <div class="tile"><h3>A big hard disk</h3><p class="soft">7.1 TB in 1.1 million files and folders took 13.6 s, by reading the drive's NTFS index. Comparing contents on a disk like this can take hours.</p></div>
+  </div>
+  <p class="soft small" style="margin-top:22px;max-width:none">Version 0.1.0 on 2 January 2027. Ryzen 7 9800X3D, 32 GB memory, WD Black SN850X; the hard disk is a Seagate ST8000DM004. Medians of 2 to 6 runs with files already in Windows' cache, except PowerShell, the first contents comparison and the hard disk, which ran once. Your times will differ.</p>
+</section>
+
+<section class="wrap">
+  <div class="head"><h2>From “disk full” to free space</h2></div>
+  <div class="grid two">
+    <div class="tile"><h3>Map and treemap</h3><p class="soft">Folders as circles, or every big file as a tile. Double-click to go deeper.</p></div>
+    <div class="tile"><h3>File search</h3><p class="soft">Filter by name, size, type and age. Find the 20 GB video you forgot.</p></div>
+    <div class="tile"><h3>Duplicate finder</h3><p class="soft">Compares a copy with the one that stays before deleting it. Files over 16 MB are checked at 16 spots, or byte by byte if you ask.</p></div>
+    <div class="tile"><h3>Clean-up</h3><p class="soft">Old temporary files, browser caches, crash dumps and developer caches go to the Recycle Bin.</p></div>
+  </div>
+  <p style="margin-top:26px"><a href="preview.html">See all of them in the preview</a></p>
+</section>
+
+<section class="wrap" id="questions">
+  <h2>Questions</h2>
+  <details><summary>Is it free?</summary><p>Yes. There is no account and there are no ads.</p></details>
+  <details><summary>Why does Windows warn me when I install it?</summary><p>The installer is not signed yet. If you downloaded it from the GitHub page linked here, choose More info, then Run anyway. GitHub lists a SHA-256 checksum for each file, so you can compare.</p></details>
+  <details><summary>Does it send my file names anywhere?</summary><p>No. Scans stay on your PC. The program contacts GitHub when it starts, to ask for a newer version, and downloads one only if you say yes.</p></details>
+  <details><summary>Can I get deleted files back?</summary><p>Files moved to the Recycle Bin can be restored until it is emptied. A permanent delete can't be undone, so check the list before you say yes.</p></details>
+  <details><summary>Do I need administrator rights?</summary><p>No. Running as administrator lets it read the index of NTFS drives directly, which makes scans of whole drives faster.</p></details>
+  <details><summary>How finished is it?</summary><p>This is the first official version. The file dialogs, emptying the Recycle Bin and dropping a folder on the window have had little testing. Please <a href="https://github.com/imzondax/SpaceHunter/issues">report what breaks</a>.</p></details>
+</section>
+</main>
+<footer class="wrap"><span>SpaceHunter, written in <a href="https://github.com/anomalyco/blood">Blood</a></span><a href="https://github.com/imzondax/SpaceHunter">Source code</a><a href="https://github.com/imzondax/SpaceHunter/releases">All versions</a><a href="https://github.com/imzondax/SpaceHunter/issues">Report a problem</a></footer>
+<script>
+// Plays the measured times at their real speed.
+const race = document.getElementById('race');
+race.hidden = false;
+race.onclick = () => document.querySelectorAll('.track i').forEach(bar => {
+  const s = +bar.closest('.lane').style.getPropertyValue('--s'), time = bar.closest('.lane').querySelector('b');
+  bar.getAnimations().forEach(a => a.cancel());
+  const run = bar.animate([{width: 0}, {width: s / 50 * 100 + '%'}], s * 1000);
+  const tick = () => { if (run.playState !== 'running') { if (run.playState === 'finished') time.textContent = s.toFixed(1) + ' s'; return; } time.textContent = ((run.currentTime || 0) / 1000).toFixed(1) + ' s'; requestAnimationFrame(tick); };
+  run.ready.then(tick, () => {});
+});
+// Download counter, from GitHub's own numbers. Without an answer the page works as plain links.
+fetch('https://api.github.com/repos/imzondax/SpaceHunter/releases?per_page=100').then(r => r.ok ? r.json() : Promise.reject(r.status)).then(releases => {
+  const total = releases.flatMap(r => r.assets).reduce((sum, a) => sum + a.download_count, 0);
+  document.getElementById('number').textContent = total.toLocaleString('en');
+  document.getElementById('word').textContent = total === 1 ? 'download' : 'downloads';
+  document.getElementById('count').hidden = !total;
+  const latest = releases.find(r => !r.prerelease), setup = latest?.assets.find(a => a.name.endsWith('-setup.exe'));
+  if (!setup) return;
+  document.getElementById('download').href = setup.browser_download_url;
+  document.getElementById('version').textContent = `Version ${latest.tag_name.slice(1)}, ${(setup.size / 1e6).toFixed(1)} MB,`;
+}).catch(() => {});
+</script>
+</body>
+</html>
