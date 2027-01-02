@@ -2,7 +2,7 @@
 
 See what is filling your drives on Windows, as a map or a treemap. Find big files and duplicates, and clean up.
 
-Written in [Blood](https://github.com/anomalyco/blood).
+Built in [Blood](https://github.com/anomalyco/blood), a modern programming language, for maximum speed.
 
 [![Downloads](https://img.shields.io/github/downloads/imzondax/SpaceHunter/total?label=downloads&color=39d6b5)](../../releases) [![Latest version](https://img.shields.io/github/v/release/imzondax/SpaceHunter?label=version&color=5aa9ff)](../../releases/latest)
 
