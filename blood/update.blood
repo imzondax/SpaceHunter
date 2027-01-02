@@ -2,7 +2,7 @@
 namespace spacehunter
 
 /// Must match Preview in installer.iss, or an updated program keeps asking.
-pub const VERSION: str = "0.1.0-preview.4"
+pub const VERSION: str = "0.1.0-preview.5"
 const RELEASES: str = "https://api.github.com/repos/imzondax/SpaceHunter/releases?per_page=10"
 const PAGE: str = "https://github.com/imzondax/SpaceHunter/releases"
 
@@ -31,9 +31,9 @@ fn later(a: [i64; 4], b: [i64; 4]) -> bool {
 }
 
 /// The newest release after `have` with an installer whose checksum GitHub lists.
-fn newest(json: str, have: str) -> Option<Update> {
+fn newest(json: str, have: str) -> Option<Update> fails { Failed } {
     let .Some(best) = version_key(have) else { return .None }
-    let list = std.json.decode<Vec<Release>>(json) catch { _ => return .None }
+    let list = std.json.decode<Vec<Release>>(json) catch { _ => fail Failed { text: "GitHub gave no list of versions" } }
     let out: Option<Update> = .None
     for r in list {
         let .Some(key) = version_key(r.tag_name) else { continue }
@@ -53,14 +53,15 @@ fn newest(json: str, have: str) -> Option<Update> {
 
 fn temp_file(name: str) -> str needs { Win } { join(env_var("TEMP") ?? ".", name) }
 
-/// Quiet on every failure: being offline is no news.
-pub fn check_update() -> Option<Update> needs { Win, std.sys.Fs } {
+/// The newer release, if there is one. Fails when GitHub can't say.
+pub fn check_update() -> Option<Update> needs { Win, std.sys.Fs } fails { Failed } {
     let _ = Win.delete_file(wide(temp_file("SpaceHunter-$VERSION-setup.exe"))) // what the last update left
     let f = temp_file("SpaceHunter-releases.json")
-    if Win.download(.None, wide_text(RELEASES), wide(f), 0, .None) != 0 { return .None }
+    if Win.download(.None, wide_text(RELEASES), wide(f), 0, .None) != 0 { fail Failed { text: "GitHub could not be reached" } }
     let text: Option<str> = try std.sys.Fs.read_text(f)
     let _ = Win.delete_file(wide(f))
-    newest(text?, VERSION)
+    let .Some(json) = text else { fail Failed { text: "GitHub's answer could not be read" } }
+    newest(json, VERSION)?
 }
 
 /// Downloads the installer and checks it against GitHub's checksum. Gives its path.

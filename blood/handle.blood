@@ -566,7 +566,7 @@ pub fn handle(mut s: App, t: Tree, live: Live, move m: Msg, mut cmds: ui.Cmds<Ms
     s.ms = std.time.wall_ns() / 1_000_000
     s.now = s.ms / 1000
     // Choosing something in a menu closes it.
-    let stays = m is .Tick | .Resized(_, _, _) | .OpenMenu(_, _, _) | .Hover(_, _, _, _) | .Set(_) | .SnapKeep(_) | .Include(_) | .Exclude(_) | .Column(_) | .Scroll(_, _)
+    let stays = m is .Tick | .Resized(_, _, _) | .OpenMenu(_, _, _) | .Hover(_, _, _, _) | .Set(_) | .SnapKeep(_) | .LookForUpdate | .Include(_) | .Exclude(_) | .Column(_) | .Scroll(_, _)
     if !stays { s.menu = .None }
     match m {
         .Tick => {}
@@ -619,7 +619,13 @@ pub fn handle(mut s: App, t: Tree, live: Live, move m: Msg, mut cmds: ui.Cmds<Ms
             s.status = "Scan cancelled"
             refresh_home(mut s, live)
         }
+        .LookForUpdate => if !s.updating {
+            s.updating = true
+            s.update_note = ""
+            let _ = live.jobs.send(.CheckUpdate)
+        }
         .OpenMenu(menu, x, y) => {
+            s.update_note = ""
             s.menu = if s.menu == menu { .None } else { menu }
             s.menu_x = x
             s.menu_y = y
@@ -1100,10 +1106,15 @@ pub fn arrive(mut s: App, t: Tree, live: Live, move d: Done) needs { Win, std.sy
         }
         .UpdateChecked(found) => {
             s.updating = false
-            // Another question is open: this one waits until the next start.
-            if found is .Some(update) && s.dialog is .None {
-                s.menu = .None
-                s.dialog = .Update { update, installed: is_installed() }
+            match found {
+                // Another question is open: this one waits until the next start.
+                .Ok(.Some(update)) => if s.dialog is .None {
+                    s.menu = .None
+                    s.dialog = .Update { update, installed: is_installed() }
+                }
+                // Only Settings shows these: at start, being offline is no news.
+                .Ok(.None) => s.update_note = "You have the newest version"
+                .Err(why) => s.update_note = why
             }
         }
         .UpdateFetched(r) => {

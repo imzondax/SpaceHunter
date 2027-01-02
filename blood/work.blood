@@ -25,7 +25,7 @@ pub fn worker(live: Live) needs { Win, std.tasks.Tasks, std.sys.Clock, std.sys.F
                 let freed: u64 = if before is .Some(b) && disk_space(root) is .Some(a) { sat_sub(a.1, b.1) } else { 0 }
                 let _ = live.out.send(.Emptied { freed, why })
             }
-            .CheckUpdate => { let _ = live.out.send(.UpdateChecked(check_update())) }
+            .CheckUpdate => { let _ = live.out.send(.UpdateChecked(match try check_update() { .Ok(u) => .Ok(u), .Err(e) => .Err(e.text) })) }
             .GetUpdate(u) => { let _ = live.out.send(.UpdateFetched(match try fetch_update(u) { .Ok(f) => .Ok(f), .Err(e) => .Err(e.text) })) }
             .Stop => break
         }

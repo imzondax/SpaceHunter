@@ -2,7 +2,7 @@ namespace spacehunter
 
 fn release(tag: str, name: str, url: str, digest: str) -> str { "{\"tag_name\":\"$tag\",\"draft\":false,\"author\":{\"id\":1},\"assets\":[{\"name\":\"spacehunter.exe\",\"size\":1,\"browser_download_url\":\"$PAGE/download/x.exe\",\"digest\":null},{\"name\":\"$name\",\"browser_download_url\":\"$url\",\"digest\":$digest}]}" }
 fn good(v: str) -> str { release("v$v", "SpaceHunter-$v-setup.exe", "$PAGE/download/v$v/s.exe", "\"sha256:AB\"") }
-fn offered(json: str, have: str) -> str { if newest(json, have) is .Some(u) { u.version.clone() } else { "" } }
+fn offered(json: str, have: str) -> str { match try newest(json, have) { .Ok(.Some(u)) => u.version.clone(), .Ok(.None) => "", .Err(_) => "failed" } }
 
 test "versions compare in order" {
     let order: Vec<str> = ["0.1.0-preview.2", "v0.1.0-preview.10", "0.1.0", "0.1.1-preview.1", "0.2.0", "1.0.0"]
@@ -20,7 +20,7 @@ test "only a newer release with a checked installer from our page is offered" {
     assert offered("[${release("v9.0.0", "a-setup.exe", "https://example.com/a-setup.exe", "\"sha256:AB\"")}]", "0.1.0") == ""
     assert offered("[${release("v9.0.0", "a-setup.exe", "$PAGE/download/a", "null")}]", "0.1.0") == ""
     assert offered("[${release("v9.0.0", "other.exe", "$PAGE/download/a", "\"sha256:AB\"")}]", "0.1.0") == ""
-    assert offered("{\"message\":\"API rate limit exceeded\"}", "0.1.0") == "" && offered("", "0.1.0") == ""
+    assert offered("{\"message\":\"API rate limit exceeded\"}", "0.1.0") == "failed" && offered("", "0.1.0") == "failed" && offered("[]", "0.1.0") == ""
 }
 
 test "the installer has the program's version" {

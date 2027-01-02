@@ -28,7 +28,7 @@ pub enum Msg {
     CloseAsked
     // Top bar
     Home, Path(str), PathEdit, PathEnter, PathLeave, Browse, Include(str), Exclude(str), Mode(SizeMode), Scan, CancelScan
-    OpenMenu(Menu, f32, f32), CloseMenu, Set(Setting), SnapKeep(str), Restart
+    OpenMenu(Menu, f32, f32), CloseMenu, Set(Setting), SnapKeep(str), LookForUpdate, Restart
     OpenSnapshot, SaveSnapshot, CompareSnapshot, Export(Format)
     // Home screen
     ScanPath(str), PickDrive(str), OpenPath(str), HidePath(str), DismissTip, Drag(u8, u64, ui.DragKind, f32, f32, u64)
@@ -223,6 +223,8 @@ pub struct App {
     pub home_busy: bool = false
     /// Looking for a newer version, or downloading it.
     pub updating: bool = false
+    /// Settings: what the last "Look for updates" found.
+    pub update_note: str = ""
     pub admin: bool = false
     pub admin_tip: bool = false
     /// The home card being dragged: (section, card), pointer travel, and the card it is over.
@@ -297,7 +299,8 @@ pub enum Done {
     Home(Home)
     Deleted { permanent: bool, tree_id: (i64, u64), out: Vec<(u32, str)> }
     Emptied { freed: u64, why: str }
-    UpdateChecked(Option<Update>)
+    /// A newer release if there is one, or why nobody knows.
+    UpdateChecked(Result<Option<Update>, str>)
     /// The installer is on disk, or why it is not.
     UpdateFetched(Result<str, str>)
 }

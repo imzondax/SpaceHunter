@@ -243,7 +243,7 @@ fn rule(mut v: ui.View<Msg>, key: str) { v.rect(key, ui.Box { w: .Fill, h: .Fixe
 fn popup(s: App, t: Tree, mut v: ui.View<Msg>) needs { std.sys.Clock } {
     if s.menu is .None { return }
     let (w, h, pad): (f32, f32, f32) = match s.menu {
-        .File => (236.0, 250.0, 10.0), .Filters => (324.0, 160.0, 12.0), .Settings => (332.0, 560.0, 16.0), .Columns => (180.0, 130.0, 10.0)
+        .File => (236.0, 250.0, 10.0), .Filters => (324.0, 160.0, 12.0), .Settings => (332.0, 640.0, 16.0), .Columns => (180.0, 130.0, 10.0)
         .FilesCategory => (200.0, 400.0, 10.0), .SnapDate => (240.0, 320.0, 10.0), .DriveCard(_) => (200.0, 80.0, 10.0), .QuickCard(_) => (200.0, 120.0, 10.0), _ => (290.0, 340.0, 10.0)
     }
     let x = clamp32(s.menu_x, 8.0, max32(s.w - w - 8.0, 8.0))
@@ -380,6 +380,15 @@ fn settings(s: App, mut v: ui.View<Msg>, w: f32) {
     if !s.admin {
         v.spacer("g", .Fill, .Fixed(10.0))
         btn(mut v, "admin", "Restart as administrator", .Second, "Whole-drive scans then read the NTFS index directly (fastest)", .Restart)
+    }
+    head(mut v, "Updates", false)
+    v.row("update", ui.Box { h: .Fixed(36.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        label(mut v, "v", "Version $VERSION", 12.0, WEAK)
+        v.spacer("g", .Fill, .Fixed(1.0))
+        btn(mut v, "look", if s.updating { "Looking…" } else { "Look for updates" }, .Second, "Asks GitHub for a newer version", .LookForUpdate, !s.updating)
+    }
+    if s.update_note != "" {
+        v.row("note", ui.Box { h: .Hug, pad: ui.Insets.xy(8.0, 2.0) }) { mut v => label(mut v, "t", s.update_note, 12.0, TEXT) }
     }
 }
 

@@ -236,6 +236,8 @@ pub fn spare_one(t: Tree, groups: Vec<DupGroup>, mut items: Vec<u32>, keep: Vec<
 
 const PART: u64 = 4096
 const READ_BUF: u64 = 1_048_576
+/// From here on a spinning disk reads files one at a time (measured: below it, the reader count makes no difference).
+const BIG: u64 = 4_194_304
 
 @derive(Copy) struct Cand { size: u64, node: u32 }
 /// Size plus the 32 hash bytes, as a map key.
@@ -302,7 +304,12 @@ pub fn find_duplicates(t: Tree, min_size: u64, p: Progress, known: Option<str>) 
         else { for f in g.files { need_full.push(Cand { size: g.size, node: f }) } }
     }
     need_full.sort_by { a, b => a.node.cmp(b.node) }
-    for g in hash_stage(t, need_full, true, std.tasks.Tasks.width(), saved, p) { groups.push(g.clone()) }
+    // Several readers make a spinning disk jump between big files: one alone reads them about twice as fast.
+    let alone = seek_penalty(t.nodes[0].name) == .Some(true)
+    let small: Vec<Cand> = [c for c in need_full if !alone || c.size < BIG]
+    let big: Vec<Cand> = [c for c in need_full if alone && c.size >= BIG]
+    for g in hash_stage(t, small, true, std.tasks.Tasks.width(), saved, p) { groups.push(g.clone()) }
+    for g in hash_stage(t, big, true, 1, saved, p) { groups.push(g.clone()) }
     groups.sort_by { a, b => (b.size * (b.files.len() - 1)).cmp(a.size * (a.files.len() - 1)) }
     groups
 }
