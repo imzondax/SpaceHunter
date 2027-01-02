@@ -242,7 +242,7 @@ const BIG: u64 = 4_194_304
 @derive(Copy) struct Cand { size: u64, node: u32 }
 /// Size plus the 32 hash bytes, as a map key.
 @derive(Copy, Eq, Hash) struct SameKey { size: u64, a: u64, b: u64, c: u64, d: u64 }
-struct Hashed { hash: [u8; 32], id: Option<(u32, u64)> }
+@derive(Copy) struct Hashed { hash: [u8; 32], id: Option<(u32, u64)> }
 
 const REC: u64 = 48
 // shortcut: past this size (about 2.8 million hashes) the saved hashes start over, drop only the oldest if anyone gets there.
@@ -278,6 +278,54 @@ fn file_key(i: FileInfo, full: bool) -> [u8; 32] {
     h.finish()
 }
 
+/// Files with the same name and size, found without opening one: a list of likely copies in a moment, where comparing
+/// contents takes a hard disk hours. Names can lie, so `delete_all` compares contents before such a copy goes.
+pub fn likely_duplicates(t: Tree, within: u32, min_size: u64) -> Vec<DupGroup> {
+    let inside = subtree(t, within)
+    let at: Map<(u64, str), u64> = Map.new()
+    let groups: Vec<DupGroup> = []
+    for i in 0..t.nodes.len() {
+        let n = t.nodes[i]
+        if !is_inside(inside, i) || !can_compare(n, min_size) { continue }
+        let key = (n.size, std.text.lower(n.name))
+        match at.get_view(key) {
+            .Some(g) => groups[g].files.push(i.to_u32())
+            .None => {
+                at.insert(key, groups.len())
+                groups.push(DupGroup { size: n.size, files: [i.to_u32()] })
+            }
+        }
+    }
+    groups.retain { g => g.files.len() > 1 }
+    groups.sort_by { a, b => (b.size * (b.files.len() - 1)).cmp(a.size * (a.files.len() - 1)) }
+    groups
+}
+
+/// A file duplicates can be looked for among: present, big enough, and readable without downloading it.
+fn can_compare(n: Node, min_size: u64) -> bool { !n.is_dir() && !n.is_deleted() && !n.is_link() && n.size >= std.num.max(min_size, 1) && !online_only(n) }
+
+pub const DIFFERS: str = "not the same content as a copy that stays, so it was kept"
+
+/// "" when `path` holds the same content as a copy that stays and is a file of its own, else why it must not be deleted.
+/// `staying`: for each kept copy, its content and that of the files which turned out different. They stay too, so a
+/// later file may be a copy of one of them.
+fn not_a_copy(path: str, keep: str, size: u64, saved: Known, mut staying: Map<str, Vec<Hashed>>, p: Progress) -> str needs { Win } {
+    let .Some(b) = hash_file(path, size, true, saved, p) else { return "it could not be read or has changed since the scan" }
+    let stay: Vec<Hashed> = match staying.remove(keep) {
+        .Some(v) => v
+        .None => match hash_file(keep, size, true, saved, p) { .Some(h) => [h], .None => { return "the copy that stays could not be read or has changed, so this one was kept" } }
+    }
+    let why = DIFFERS
+    for a in stay {
+        if a.hash != b.hash { continue }
+        why = if a.id is .Some(x) && b.id is .Some(y) && x == y { "another name for a copy that stays, so deleting it frees nothing" } else { "" }
+        break
+    }
+    if why == DIFFERS { stay.push(b) }
+    staying.insert(keep.clone(), stay)
+    why
+}
+
 /// Size -> first/middle/last 4 KiB hash -> full BLAKE3. Progress counts hashed bytes.
 /// `within`: both copies must be in this folder; 0 is the whole scan. `known`: the file that keeps hashes between hunts.
 pub fn find_duplicates(t: Tree, within: u32, min_size: u64, p: Progress, known: Option<str>) -> Vec<DupGroup> needs { Win, std.tasks.Tasks, std.sys.Fs } {
@@ -287,7 +335,7 @@ pub fn find_duplicates(t: Tree, within: u32, min_size: u64, p: Progress, known: 
     let all: Vec<Cand> = []
     for i in 0..t.nodes.len() {
         let n = t.nodes[i]
-        if is_inside(inside, i) && !n.is_dir() && !n.is_deleted() && !n.is_link() && n.size >= std.num.max(min_size, 1) && !online_only(n) { all.push(Cand { size: n.size, node: i.to_u32() }) }
+        if is_inside(inside, i) && can_compare(n, min_size) { all.push(Cand { size: n.size, node: i.to_u32() }) }
     }
     all.sort_by { a, b => a.size.cmp(b.size) }
     let cands: Vec<Cand> = []

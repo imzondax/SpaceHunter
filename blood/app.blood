@@ -47,7 +47,7 @@ pub enum Msg {
     // Files
     Name(str), Regex, Cat(Option<Category>), NoExt, MinSize(str), Older(str), OnDisk, Sort(SortCol)
     // Duplicates
-    DupMin(str), Hunt, HuntIn(u32), HuntAll, StopHunt, NewHunt, Extras(Option<u64>, bool), TrashAll(bool), Keep(u64, u32)
+    DupMin(str), Hunt, HuntFull, HuntIn(u32), HuntAll, StopHunt, NewHunt, Extras(Option<u64>, bool), TrashAll(bool), Keep(u64, u32)
     // Clean up
     CleanOn(u64), CleanOpen(u64), Clean, EmptyBin, DismissDone
     // Changes
@@ -172,6 +172,8 @@ pub struct App {
     pub dup_min: str = "1MB"
     pub dups: Vec<DupGroup> = []
     pub dup_ran: bool = false
+    /// The groups share a name and size; their contents were not compared.
+    pub dup_likely: bool = false
     /// The copy the user chose to keep, per group.
     pub dup_keep: Map<u64, u32> = Map.new()
     /// The copy that stays in each group.
@@ -194,6 +196,8 @@ pub struct App {
     pub del: Running = Running {}
     /// Items and bytes in the running delete.
     pub del_total: Sum = Sum {}
+    /// Copies are being deleted, each compared with the one that stays first.
+    pub del_compare: bool = false
     /// Last finished delete: (permanent, done, bytes, failed).
     pub last_delete: Option<(bool, u64, u64, u64)> = .None
     pub emptying: bool = false
@@ -292,7 +296,8 @@ pub enum Job {
     GetUpdate(Update)
     Stop
 }
-pub struct Doomed { pub node: u32, pub path: str, pub link: bool, pub dir: bool, pub size: u64 }
+/// `same_as`: the copy that stays; the item goes only if its content is the same. "" for no check.
+pub struct Doomed { pub node: u32, pub path: str, pub link: bool, pub dir: bool, pub size: u64, pub same_as: str = "" }
 
 /// What came back from a worker.
 pub enum Done {

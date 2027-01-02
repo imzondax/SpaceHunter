@@ -247,8 +247,8 @@ fn dup_tab(s: App, t: Tree, live: Live, mut v: ui.View<Msg>) needs { std.sys.Clo
     }
     if s.dup_rows.is_empty() {
         centred(s, mut v, "start") { mut v =>
-            if s.dup_ran { mascot(s, mut v, "No look-alikes found", "No two files over ${s.dup_min.trim()} have the same content. Try a smaller size.") }
-            else { mascot(s, mut v, "Hunt for look-alikes", "Finds files with exactly the same content, so you can keep one copy and free the rest.") }
+            if s.dup_ran { mascot(s, mut v, "No look-alikes found", if s.dup_likely { "No two files over ${s.dup_min.trim()} have the same name and size. Comparing all contents also finds renamed copies." } else { "No two files over ${s.dup_min.trim()} have the same content. Try a smaller size." }) }
+            else { mascot(s, mut v, "Hunt for look-alikes", "Lists files with the same name and size at once. Before a copy is deleted, its content is compared with the one that stays.") }
             gap(mut v, "a", 16.0)
             label(mut v, "only", "Only files bigger than", 13.0, WEAK)
             gap(mut v, "b", 4.0)
@@ -258,7 +258,9 @@ fn dup_tab(s: App, t: Tree, live: Live, mut v: ui.View<Msg>) needs { std.sys.Clo
                 input(mut v, "min", "Smallest file to compare", s.dup_min, "250MB", .Fixed(76.0), { move x => Msg.DupMin(x) })
             }
             gap(mut v, "d", 18.0)
-            btn(mut v, "go", "Start the hunt", .Accent, "Files of the same size are compared by a quick hash of their first, middle and last 4 KB,\nthen by a full BLAKE3 hash of their content. Only identical files are matched.", .Hunt, true, 40.0)
+            btn(mut v, "go", "Start the hunt", .Accent, "Takes a moment: no file is opened. Copies that were renamed are not found this way", .Hunt, true, 40.0)
+            gap(mut v, "f", 8.0)
+            btn(mut v, "full", "Compare all contents (slow)", .Second, "Also finds renamed copies, and lists only identical files. Can take hours on a hard disk.\nFiles of the same size are compared by a quick hash of their first, middle and last 4 KB, then by a full BLAKE3 hash", .HuntFull)
             if s.dup_root != 0 {
                 gap(mut v, "e", 8.0)
                 btn(mut v, "all", "Use the whole scan instead", .Second, "Hunt in everything that was scanned, not only this folder", .HuntAll)
@@ -266,8 +268,8 @@ fn dup_tab(s: App, t: Tree, live: Live, mut v: ui.View<Msg>) needs { std.sys.Clo
         }
         return
     }
-    title(mut v, "sum", "${fmt_size(s.dup_sum.bytes)} can be freed", 22.0)
-    label(mut v, "groups", "${fmt_count(s.dup_sum.count)} groups of identical files · one copy of each always stays", 14.0, WEAK)
+    title(mut v, "sum", "${if s.dup_likely { "Up to " } else { "" }}${fmt_size(s.dup_sum.bytes)} can be freed", 22.0)
+    label(mut v, "groups", if s.dup_likely { "${fmt_count(s.dup_sum.count)} groups with the same name and size · contents are compared before anything is deleted" } else { "${fmt_count(s.dup_sum.count)} groups of identical files · one copy of each always stays" }, 14.0, WEAK)
     if s.dup_note != "" { label(mut v, "note", s.dup_note, 13.0, WARN) }
     if !s.selected.is_empty() { text_in(mut v, "picked", "${fmt_count(s.selected.len())} copies selected · ${fmt_size(s.picked(t))}", strong(14.0), rgb(TEXT)) }
     gap(mut v, "a", 6.0)
@@ -551,6 +553,7 @@ fn dialog(s: App, t: Tree, mut v: ui.View<Msg>) {
                         if risky > 0 {
                             v.col("risk", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(12.0, 8.0), style: v.style(ui.Style { bg: .Some(mix(CARD, WARN, 0.12)), radius: 12.0 }) }) { mut v => note(mut v, "t", "${fmt_count(risky)} of them are in program, game or system folders. Deleting them can stop those apps from working.", 14.0, WARN) }
                         }
+                        if s.tab is .Duplicates { note(mut v, "same", "Each one is first compared with the copy that stays. One of each content is always kept.", 14.0, WEAK) }
                         // Every item, name then folder, in a scrolling well.
                         v.col("well", ui.Box { w: .Fixed(440.0), h: .Hug, pad: ui.Insets.xy(12.0, 8.0), style: v.style(ui.Style { bg: .Some(rgb(PANEL)), radius: 12.0 }) }) { mut v =>
                             v.stack("fit", ui.Box { w: .Fixed(416.0), h: .Fixed(std.num.min<u64>(items.len(), 5).to_f32() * ROW_H), style: v.style(ui.Style { clip_children: true }) }) { mut v =>

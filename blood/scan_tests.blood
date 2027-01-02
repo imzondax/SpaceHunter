@@ -195,6 +195,42 @@ test "duplicates: saved hashes are reused, until a file changes" {
     }
 }
 
+test "likely duplicates: listed by name and size, but only real copies are deleted" {
+    provide { std.sys.Host, Win, std.tasks.PoolTasks } {
+        let d = fixture("likely")?
+        std.sys.Fs.make_dir_all("$d\\c")?
+        std.sys.Fs.make_dir_all("$d\\e")?
+        std.sys.Fs.make_dir_all("$d\\f")?
+        put("$d\\a\\b\\ONE.mp4", 1, 10_000)? // a real copy
+        put("$d\\c\\one.mp4", 9, 10_000)? // same name and size, other content
+        put("$d\\f\\one.mp4", 9, 10_000)? // and a copy of that one
+        std.sys.Fs.link_os(std.path.OsPath.from_str("$d\\a\\one.mp4"), std.path.OsPath.from_str("$d\\e\\one.mp4"))? // the same file again
+        let t = scan_all(d)?
+        let g = likely_duplicates(t, 0, 1)
+        assert g.len() == 1 && g[0].files.len() == 5 // two.mp4 has another name
+        assert likely_duplicates(t, find(t, "b"), 1).len() == 0 && likely_duplicates(t, 0, 10_001).len() == 0
+        let keep = NONE
+        for i in g[0].files { if t.path(i) == "$d\\a\\one.mp4" { keep = i } }
+        let items: Vec<u32> = [i for i in g[0].files if i != keep]
+        let stays = copies_that_stay(t, g, items, [keep])
+        assert stays.len() == 4
+        // The kept copy itself ticked: another one stays instead.
+        assert copies_that_stay(t, g, [keep], [keep]).get(keep)? != keep
+        let todo: Vec<Doomed> = []
+        for i in items { todo.push(Doomed { node: i, path: t.path(i), link: false, dir: false, size: 10_000, same_as: t.path(stays.get(i)?) }) }
+        let out = delete_all(todo, true, Progress.new(), .None)
+        assert out.len() == 4
+        assert !path_exists("$d\\a\\b\\ONE.mp4") && path_exists("$d\\a\\one.mp4")
+        assert path_exists("$d\\c\\one.mp4") != path_exists("$d\\f\\one.mp4") && path_exists("$d\\e\\one.mp4")
+        assert out.filter({ x => x.1 == "" }).len() == 2 && out.any({ x => x.1.ends_with(DIFFERS) })
+        // The copy that stays is gone: nothing may be deleted on its word.
+        let lone = find(t, "two.mp4")
+        let last = delete_all([Doomed { node: lone, path: t.path(lone), link: false, dir: false, size: 10_000, same_as: "$d\\gone.mp4" }], true, Progress.new(), .None)
+        assert last[0].1 != "" && path_exists("$d\\a\\b\\two.mp4")
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
 test "cleanup finds only old regenerable files" {
     provide { std.sys.Host, Win, std.tasks.PoolTasks } {
         let d = fixture("clean")?

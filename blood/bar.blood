@@ -159,7 +159,7 @@ fn status_bar(s: App, t: Tree, live: Live, mut v: ui.View<Msg>) {
             label(mut v, "scan", "Scanning… $p · ${std.text.fmt_f64_fixed_ties_even(secs, 1)} s · ${fmt_count(rate)} files/s", 12.5, TEXT)
         } else if s.has_tree {
             if s.hunt.on { label(mut v, "hunt", "Comparing files for duplicates… ${fmt_size(live.hunt.bytes.load(.Relaxed))} read", 12.5, TEXT) }
-            if s.del.on { label(mut v, "del", "Deleting… ${fmt_count(live.del.files.load(.Relaxed))} of ${fmt_count(s.del_total.count)} items", 12.5, TEXT) }
+            if s.del.on { label(mut v, "del", "${if s.del_compare { "Comparing, then deleting…" } else { "Deleting…" }} ${fmt_count(live.del.files.load(.Relaxed))} of ${fmt_count(s.del_total.count)} items", 12.5, TEXT) }
             if s.emptying { label(mut v, "bin", "Emptying the Recycle Bin…", 12.5, TEXT) }
             if t.errors > 0 { label(mut v, "errors", "${fmt_count(t.errors)} items could not be read", 12.5, WARN) }
         } else {

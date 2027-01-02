@@ -116,6 +116,7 @@ fn hunted(mut s: App, t: Tree, found: Vec<DupGroup>, cancelled: bool) needs { st
     for g in found { for i in g.files { if in_app_folder(t, i) { let _ = s.dup_app.insert(i) } } }
     let secs = (std.time.wall_ns() / 1_000_000 - s.hunt.start).to_f64() / 1000.0
     s.status = if cancelled { "Duplicate search cancelled: ${found.len()} groups so far, not every file was compared" } else { "${found.len()} duplicate groups found in ${std.text.fmt_f64_fixed_ties_even(secs, 1)} s" }
+    if s.dup_likely { s.status = "${found.len()} groups of likely copies" }
     s.dups = found.clone()
     s.ver += 1
 }

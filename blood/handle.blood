@@ -283,11 +283,25 @@ pub fn hunt_in(mut s: App, folder: u32) {
     s.dup_ran = false
 }
 
+/// Lists likely copies at once; no file is opened.
+fn quick_hunt(mut s: App, t: Tree) needs { std.sys.Clock } {
+    if s.hunt.on { return }
+    let .Some(n) = parse_size(s.dup_min) else {
+        s.status = "Size not understood: try 1MB or 250MB"
+        return
+    }
+    s.hunt.start = s.ms
+    s.dup_likely = true
+    hunted(mut s, t, likely_duplicates(t, s.dup_root, n), false)
+}
+
+/// Compares contents: exact, and slow on a hard disk.
 fn start_hunt(mut s: App, live: Live) {
     if s.hunt.on { return }
     match parse_size(s.dup_min) {
         .Some(n) => {
             s.hunt_min = n
+            s.dup_likely = false
             s.hunt = Running { on: true, start: s.ms }
             live.hunt.reset()
             live.hunt.set_cancel(false)
@@ -298,6 +312,21 @@ fn start_hunt(mut s: App, live: Live) {
 }
 
 fn live_copies(t: Tree, g: DupGroup) -> Vec<u32> { [i for i in g.files if !t.nodes[i.to_u64()].is_deleted()] }
+
+/// For every copy in `items`, one of its group that is not in `items`: the kept copy if it can be.
+pub fn copies_that_stay(t: Tree, groups: Vec<DupGroup>, items: Vec<u32>, kept: Vec<u32>) -> Map<u32, u32> {
+    let going: Set<u32> = Set.new()
+    for i in items { let _ = going.insert(i) }
+    let out: Map<u32, u32> = Map.new()
+    for g in 0..groups.len() {
+        let stay = if g < kept.len() && !going.contains(kept[g]) { kept[g] } else { NONE }
+        let live = live_copies(t, groups[g])
+        for i in live { if stay == NONE && !going.contains(i) { stay = i } }
+        if stay == NONE { continue } // `spare_one` always leaves one
+        for i in live { if going.contains(i) { out.insert(i, stay) } }
+    }
+    out
+}
 
 /// The copy of a group that stays: the user's pick, else one in a program or game folder, else the newest.
 pub fn kept_copy(t: Tree, live: Vec<u32>, pick: Option<u32>, apps: Set<u32>) -> u32 {
@@ -546,11 +575,13 @@ fn start_delete(mut s: App, t: Tree, items: Vec<u32>, permanent: bool, live: Liv
         return
     }
     let todo: Vec<Doomed> = []
+    let stays = if s.tab is .Duplicates { copies_that_stay(t, s.dups, items, s.kept) } else { Map.new() }
+    s.del_compare = !stays.is_empty()
     s.del_total = Sum {}
     for i in items {
         if protected(t, i) { continue } // last line of defence: system files are never deleted
         let n = t.nodes[i.to_u64()]
-        todo.push(Doomed { node: i, path: t.path(i), link: n.is_link(), dir: n.is_dir(), size: n.size })
+        todo.push(Doomed { node: i, path: t.path(i), link: n.is_link(), dir: n.is_dir(), size: n.size, same_as: match stays.get_view(i) { .Some(k) => t.path(k), .None => "" } })
         s.del_total.count += 1
         s.del_total.bytes += n.size
     }
@@ -824,10 +855,11 @@ pub fn handle(mut s: App, t: Tree, live: Live, move m: Msg, mut cmds: ui.Cmds<Ms
             sort_results(mut s, t)
         }
         .DupMin(x) => s.dup_min = x
-        .Hunt => start_hunt(mut s, live)
+        .Hunt => quick_hunt(mut s, t)
+        .HuntFull => start_hunt(mut s, live)
         .HuntIn(i) => if !s.hunt.on {
             hunt_in(mut s, i)
-            start_hunt(mut s, live)
+            quick_hunt(mut s, t)
         }
         .HuntAll => hunt_in(mut s, 0)
         .StopHunt => live.hunt.set_cancel(true)
@@ -1184,19 +1216,23 @@ pub fn edit(mut s: App, mut t: Tree, move c: TreeChange) {
             let done: u64 = 0
             let freed: u64 = 0
             let fails: Vec<str> = []
+            let differs: Set<u32> = Set.new()
             for (i, why) in out {
                 if why != "" {
                     fails.push(why.clone())
+                    if why.ends_with(DIFFERS) { let _ = differs.insert(i) }
                     continue
                 }
                 freed += t.nodes[i.to_u64()].size
                 t.remove(i)
                 done += 1
             }
+            // Only the name and size were alike: off the list.
+            if !differs.is_empty() { for k in 0..s.dups.len() { s.dups[k].files.retain { i => !differs.contains(i) } } }
             s.gen += 1
             s.selected = Set.new()
             s.status = if permanent { "Deleted $done item(s), ${fmt_size(freed)} freed" } else { "Recycled $done item(s), ${fmt_size(freed)} moved to the Recycle Bin" }
-            if fails.len() > 0 { s.status = "${s.status} · ${fails.len()} failed: ${fails[0]}" }
+            if fails.len() > 0 { s.status = "${s.status} · ${fails.len()} not deleted: ${fails[0]}" }
             s.last_delete = .Some((permanent, done, freed, fails.len()))
         }
         .Rename { node, name } => {
