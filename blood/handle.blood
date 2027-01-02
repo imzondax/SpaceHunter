@@ -273,6 +273,30 @@ fn sort_results(mut s: App, t: Tree) {
 
 // ---------- duplicates ----------
 
+/// Points the Duplicates tab at a folder (0: the whole scan) and drops what an earlier hunt found.
+pub fn hunt_in(mut s: App, folder: u32) {
+    s.tab = .Duplicates
+    s.dup_root = folder
+    s.dup_note = ""
+    s.dups = []
+    s.dup_keep = Map.new()
+    s.dup_ran = false
+}
+
+fn start_hunt(mut s: App, live: Live) {
+    if s.hunt.on { return }
+    match parse_size(s.dup_min) {
+        .Some(n) => {
+            s.hunt_min = n
+            s.hunt = Running { on: true, start: s.ms }
+            live.hunt.reset()
+            live.hunt.set_cancel(false)
+            live.hunt_done.store(false, .Relaxed)
+        }
+        .None => s.status = "Size not understood: try 1MB or 250MB"
+    }
+}
+
 fn live_copies(t: Tree, g: DupGroup) -> Vec<u32> { [i for i in g.files if !t.nodes[i.to_u64()].is_deleted()] }
 
 /// The copy of a group that stays: the user's pick, else one in a program or game folder, else the newest.
@@ -800,25 +824,14 @@ pub fn handle(mut s: App, t: Tree, live: Live, move m: Msg, mut cmds: ui.Cmds<Ms
             sort_results(mut s, t)
         }
         .DupMin(x) => s.dup_min = x
-        .Hunt => if !s.hunt.on {
-            match parse_size(s.dup_min) {
-                .Some(n) => {
-                    s.hunt_min = n
-                    s.hunt = Running { on: true, start: s.ms }
-                    live.hunt.reset()
-                    live.hunt.set_cancel(false)
-                    live.hunt_done.store(false, .Relaxed)
-                }
-                .None => s.status = "Size not understood: try 1MB or 250MB"
-            }
+        .Hunt => start_hunt(mut s, live)
+        .HuntIn(i) => if !s.hunt.on {
+            hunt_in(mut s, i)
+            start_hunt(mut s, live)
         }
+        .HuntAll => hunt_in(mut s, 0)
         .StopHunt => live.hunt.set_cancel(true)
-        .NewHunt => {
-            s.dup_note = ""
-            s.dups = []
-            s.dup_keep = Map.new()
-            s.dup_ran = false
-        }
+        .NewHunt => hunt_in(mut s, s.dup_root)
         .Extras(g, apps) => select_extras(mut s, t, g, apps)
         .TrashAll(permanent) => {
             if s.selected.is_empty() { select_extras(mut s, t, .None, true) }
@@ -1151,6 +1164,7 @@ pub fn edit(mut s: App, mut t: Tree, move c: TreeChange) {
             s.dups = []
             s.dup_keep = Map.new()
             s.dup_ran = false
+            s.dup_root = 0
             s.dup_note = ""
             s.results = []
             s.q_key = ""

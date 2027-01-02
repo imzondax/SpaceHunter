@@ -259,6 +259,10 @@ fn dup_tab(s: App, t: Tree, live: Live, mut v: ui.View<Msg>) needs { std.sys.Clo
             }
             gap(mut v, "d", 18.0)
             btn(mut v, "go", "Start the hunt", .Accent, "Files of the same size are compared by a quick hash of their first, middle and last 4 KB,\nthen by a full BLAKE3 hash of their content. Only identical files are matched.", .Hunt, true, 40.0)
+            if s.dup_root != 0 {
+                gap(mut v, "e", 8.0)
+                btn(mut v, "all", "Use the whole scan instead", .Second, "Hunt in everything that was scanned, not only this folder", .HuntAll)
+            }
         }
         return
     }

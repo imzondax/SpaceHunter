@@ -64,8 +64,8 @@ pub fn delete_all(todo: Vec<Doomed>, permanent: bool, p: Progress) -> Vec<(u32, 
 }
 
 /// The duplicate search, run beside the window while the tree stays as it is.
-pub fn hunt(t: Tree, min: u64, live: Live) -> Vec<DupGroup> needs { Win, std.tasks.Tasks, std.sys.Fs } {
-    let found = find_duplicates(t, min, live.hunt, app_file("hashes.bin"))
+pub fn hunt(t: Tree, within: u32, min: u64, live: Live) -> Vec<DupGroup> needs { Win, std.tasks.Tasks, std.sys.Fs } {
+    let found = find_duplicates(t, within, min, live.hunt, app_file("hashes.bin"))
     live.hunt_done.store(true, .Release)
     found
 }

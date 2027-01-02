@@ -279,14 +279,15 @@ fn file_key(i: FileInfo, full: bool) -> [u8; 32] {
 }
 
 /// Size -> first/middle/last 4 KiB hash -> full BLAKE3. Progress counts hashed bytes.
-/// `known`: the file that keeps hashes between hunts.
-pub fn find_duplicates(t: Tree, min_size: u64, p: Progress, known: Option<str>) -> Vec<DupGroup> needs { Win, std.tasks.Tasks, std.sys.Fs } {
+/// `within`: both copies must be in this folder; 0 is the whole scan. `known`: the file that keeps hashes between hunts.
+pub fn find_duplicates(t: Tree, within: u32, min_size: u64, p: Progress, known: Option<str>) -> Vec<DupGroup> needs { Win, std.tasks.Tasks, std.sys.Fs } {
     let saved = Known.open(known)
     defer if saved.file != INVALID_HANDLE { close_handle(saved.file) }
+    let inside = subtree(t, within)
     let all: Vec<Cand> = []
     for i in 0..t.nodes.len() {
         let n = t.nodes[i]
-        if !n.is_dir() && !n.is_deleted() && !n.is_link() && n.size >= std.num.max(min_size, 1) && !online_only(n) { all.push(Cand { size: n.size, node: i.to_u32() }) }
+        if is_inside(inside, i) && !n.is_dir() && !n.is_deleted() && !n.is_link() && n.size >= std.num.max(min_size, 1) && !online_only(n) { all.push(Cand { size: n.size, node: i.to_u32() }) }
     }
     all.sort_by { a, b => a.size.cmp(b.size) }
     let cands: Vec<Cand> = []

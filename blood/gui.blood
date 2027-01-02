@@ -90,8 +90,9 @@ fn window(live: Live, open: Option<str>) needs { Win, Shim, ui.WindowHost, ui.de
         }
         if s.hunt.on {
             let min = s.hunt_min
+            let within = s.dup_root
             let (open, found) = scope {
-                let job = fork { hunt(tree, min, live) }
+                let job = fork { hunt(tree, within, min, live) }
                 let open = pass(mut r, mut s, tree, live, true)
                 live.hunt.set_cancel(live.hunt.cancelled() || !open)
                 (open, match job.join() { .Ok(v) => v, .Err(_) => [] })
@@ -336,6 +337,7 @@ fn entry_menu(s: App, t: Tree, i: u32, mut v: ui.View<Msg>) {
         }
         item(mut v, "launch", "Open folder", true, true, .Launch(i))
         item(mut v, "reveal", "Show in file manager", false, true, .Reveal(i))
+        item(mut v, "dups", "Find duplicates here", false, !s.hunt.on, .HuntIn(i))
     } else {
         // Opens with the default app, as a double-click in Explorer would (programs run).
         item(mut v, "launch", "Open file", true, true, .Launch(i))

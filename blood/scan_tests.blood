@@ -152,8 +152,11 @@ test "duplicates: same content only, hard links are one file, one copy is always
         std.sys.Fs.link_os(std.path.OsPath.from_str("$d\\a\\one.mp4"), std.path.OsPath.from_str("$d\\a\\same.mp4"))?
         put("$d\\a\\other.mp4", 9, 10_000)? // same size, other content
         let t = scan_all(d)?
-        let g = find_duplicates(t, 1, Progress.new(), .None)
+        let g = find_duplicates(t, 0, 1, Progress.new(), .None)
         assert g.len() == 1 && g[0].size == 10_000 && g[0].files.len() == 2
+        // Only inside one folder: a\b holds two.mp4 but not its copy, a holds both.
+        assert find_duplicates(t, find(t, "b"), 1, Progress.new(), .None).len() == 0
+        assert find_duplicates(t, find(t, "a"), 1, Progress.new(), .None).len() == 1
         let kept = g[0].files[0]
         let three = find(t, "three.txt")
         let all: Vec<u32> = [g[0].files[0], g[0].files[1], three]
@@ -170,23 +173,23 @@ test "duplicates: saved hashes are reused, until a file changes" {
         let saved = "$d.bin"
         if path_exists(saved) { std.sys.Fs.remove(saved)? }
         let t = scan_all(d)?
-        assert find_duplicates(t, 1, Progress.new(), .Some(saved.clone())).len() == 1
+        assert find_duplicates(t, 0, 1, Progress.new(), .Some(saved.clone())).len() == 1
         let again = Progress.new()
-        assert find_duplicates(t, 1, again, .Some(saved.clone())).len() == 1 && again.counts().bytes == 0
+        assert find_duplicates(t, 0, 1, again, .Some(saved.clone())).len() == 1 && again.counts().bytes == 0
         // A record cut short is dropped, the rest still counts.
         let b = std.sys.Fs.read(saved)?
         assert b.len() == 4 * 48 // two files, quick and full
         std.sys.Fs.write(saved, b.view_range(0, b.len() - 5).to_vec())?
         let cut = Progress.new()
-        assert find_duplicates(t, 1, cut, .Some(saved.clone())).len() == 1 && cut.counts().bytes > 0
+        assert find_duplicates(t, 0, 1, cut, .Some(saved.clone())).len() == 1 && cut.counts().bytes > 0
         assert std.sys.Fs.read(saved)?.len() == 4 * 48
         // Same size, other content: no longer a copy. A file deleted since the scan is none either.
         put("$d\\a\\one.mp4", 7, 10_000)?
-        assert find_duplicates(t, 1, Progress.new(), .Some(saved.clone())).len() == 0
+        assert find_duplicates(t, 0, 1, Progress.new(), .Some(saved.clone())).len() == 0
         put("$d\\a\\one.mp4", 1, 10_000)?
-        assert find_duplicates(t, 1, Progress.new(), .Some(saved.clone())).len() == 1
+        assert find_duplicates(t, 0, 1, Progress.new(), .Some(saved.clone())).len() == 1
         std.sys.Fs.remove("$d\\a\\one.mp4")?
-        assert find_duplicates(t, 1, Progress.new(), .Some(saved.clone())).len() == 0
+        assert find_duplicates(t, 0, 1, Progress.new(), .Some(saved.clone())).len() == 0
         std.sys.Fs.remove(saved)?
         std.sys.Fs.remove_tree(d)?
     }

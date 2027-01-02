@@ -108,7 +108,7 @@ fn run_cli(c: Cli) needs { Win, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, s
     let dupes: Option<Vec<DupGroup>> = .None
     if c.dupes {
         let .Some(min) = parse_size(c.dupes_min) else { fail Failed { text: "bad --dupes-min" } }
-        dupes = .Some(find_duplicates(tree, min, Progress.new(), app_file("hashes.bin")))
+        dupes = .Some(find_duplicates(tree, 0, min, Progress.new(), app_file("hashes.bin")))
     }
     let stats = Stats.compute(tree, cats, 0, mode, c.top, at)
     let fmt = c.format ?? Format.from_ext(c.output ?? "") ?? Format.Text

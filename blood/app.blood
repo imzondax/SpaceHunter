@@ -47,7 +47,7 @@ pub enum Msg {
     // Files
     Name(str), Regex, Cat(Option<Category>), NoExt, MinSize(str), Older(str), OnDisk, Sort(SortCol)
     // Duplicates
-    DupMin(str), Hunt, StopHunt, NewHunt, Extras(Option<u64>, bool), TrashAll(bool), Keep(u64, u32)
+    DupMin(str), Hunt, HuntIn(u32), HuntAll, StopHunt, NewHunt, Extras(Option<u64>, bool), TrashAll(bool), Keep(u64, u32)
     // Clean up
     CleanOn(u64), CleanOpen(u64), Clean, EmptyBin, DismissDone
     // Changes
@@ -167,6 +167,8 @@ pub struct App {
     // Duplicates
     pub hunt: Running = Running {}
     pub hunt_min: u64 = 0
+    /// The folder to hunt in; 0 is the whole scan.
+    pub dup_root: u32 = 0
     pub dup_min: str = "1MB"
     pub dups: Vec<DupGroup> = []
     pub dup_ran: bool = false

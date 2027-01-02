@@ -16,15 +16,15 @@ fn results(s: App, t: Tree, live: Live, mut v: ui.View<Msg>) needs { std.sys.Clo
                 match s.tab {
                     .Explore => explore(s, t, mut v)
                     .Breakdown => {
-                        scope_line(s, mut v, scope_text(s, t))
+                        scope_line(s, mut v, scope_text(s, t, s.root))
                         breakdown(s, t, mut v)
                     }
                     .Files => {
-                        scope_line(s, mut v, scope_text(s, t))
+                        scope_line(s, mut v, scope_text(s, t, s.root))
                         files_tab(s, t, mut v)
                     }
                     .Duplicates => {
-                        scope_line(s, mut v, "Covers the whole scan")
+                        scope_line(s, mut v, scope_text(s, t, s.dup_root))
                         dup_tab(s, t, live, mut v)
                     }
                     .Cleanup => {
@@ -75,10 +75,10 @@ fn tab_bar(s: App, mut v: ui.View<Msg>) {
 fn scope_line(s: App, mut v: ui.View<Msg>, text: str) {
     v.row("scope", ui.Box { w: .Fill, h: .Fixed(SCOPE_H), align: .Center }) { mut v => label(mut v, "t", fit(mut v, text, font(13.0), s.main_w(), .Middle), 13.0, WEAK) }
 }
-/// The folder Breakdown and Files cover (the tree's selection).
-fn scope_text(s: App, t: Tree) -> str {
-    let p = elide_middle(mask(t.path(s.root), s.hide), 90)
-    if s.root == 0 { "Whole scan · $p" } else { "In $p" }
+/// The folder a tab covers: the tree's selection for Breakdown and Files, the one being hunted in for Duplicates.
+fn scope_text(s: App, t: Tree, i: u32) -> str {
+    let p = elide_middle(mask(t.path(i), s.hide), 90)
+    if i == 0 { "Whole scan · $p" } else { "In $p" }
 }
 
 fn explore(s: App, t: Tree, mut v: ui.View<Msg>) needs { std.sys.Clock } {
