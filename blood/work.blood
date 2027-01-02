@@ -25,6 +25,8 @@ pub fn worker(live: Live) needs { Win, std.tasks.Tasks, std.sys.Clock, std.sys.F
                 let freed: u64 = if before is .Some(b) && disk_space(root) is .Some(a) { sat_sub(a.1, b.1) } else { 0 }
                 let _ = live.out.send(.Emptied { freed, why })
             }
+            .CheckUpdate => { let _ = live.out.send(.UpdateChecked(check_update())) }
+            .GetUpdate(u) => { let _ = live.out.send(.UpdateFetched(match try fetch_update(u) { .Ok(f) => .Ok(f), .Err(e) => .Err(e.text) })) }
             .Stop => break
         }
     }
@@ -62,8 +64,8 @@ pub fn delete_all(todo: Vec<Doomed>, permanent: bool, p: Progress) -> Vec<(u32, 
 }
 
 /// The duplicate search, run beside the window while the tree stays as it is.
-pub fn hunt(t: Tree, min: u64, live: Live) -> Vec<DupGroup> needs { Win, std.tasks.Tasks } {
-    let found = find_duplicates(t, min, live.hunt)
+pub fn hunt(t: Tree, min: u64, live: Live) -> Vec<DupGroup> needs { Win, std.tasks.Tasks, std.sys.Fs } {
+    let found = find_duplicates(t, min, live.hunt, app_file("hashes.bin"))
     live.hunt_done.store(true, .Release)
     found
 }

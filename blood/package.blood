@@ -19,12 +19,13 @@ Package {
             "ReadFile", "SetFilePointerEx", "SetFileAttributesW", "WriteFile", "DeleteFileW", "RemoveDirectoryW", "MoveFileExW"
             "RegGetValueW", "GetCurrentProcess", "OpenProcessToken", "GetTokenInformation", "LocalAlloc", "LocalFree", "RtlMoveMemory"
             "SHFileOperationW", "SHEmptyRecycleBinW", "SHChangeNotify", "ShellExecuteW", "GetEnvironmentVariableW", "IsUserAnAdmin", "SystemParametersInfoW", "ExitProcess"
+            "URLDownloadToFileW"
             "spacehunter_*"
         ]
         windows: Link {
             c_sources: ["win/shim.c"]
             c_flags: ["-std=c23", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS"]
-            libs: ["ntdll", "kernel32", "advapi32", "shell32", "comctl32", "dwmapi", "ole32", "user32", "dxguid", "uuid"]
+            libs: ["ntdll", "kernel32", "advapi32", "shell32", "comctl32", "dwmapi", "ole32", "user32", "dxguid", "uuid", "urlmon"]
         }
     }
     windows: Windows { icon: "icon.ico", product: "SpaceHunter", description: "Superfast storage analyzer", company: "KG Tech", copyright: "KG Tech" }

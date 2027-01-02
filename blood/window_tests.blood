@@ -107,3 +107,28 @@ test "the ring's steps end exactly where the used share does" {
     }
     assert !ring_angle(0, 0.0).1 && ring_angle(RING_N - 1, 1.0).1
 }
+
+test "one click on a folder in the tree opens it" {
+    let t = Tree.new("test", 0)
+    t.nodes.push(Node { name: "C:\\x", first_child: 1, child_count: 2, flags: F_DIR })
+    t.nodes.push(Node { name: "a", parent: 0, first_child: 3, child_count: 1, flags: F_DIR })
+    t.nodes.push(Node { name: "b.txt", parent: 0, size: 1 })
+    t.nodes.push(Node { name: "c.txt", parent: 1, size: 1 })
+    let s = App {}
+    s.rows = [(0, 0), (1, 1), (2, 1)]
+    let _ = s.expanded.insert(0)
+    let row = Press { x: 300.0, y: 0.0, right: false, twice: false, ctrl: false, shift: false }
+    tree_press(mut s, t, 1, row)
+    assert s.expanded.contains(1) && s.root == 1 && s.selected.contains(1)
+    tree_press(mut s, t, 1, Press { twice: true, ..row }) // a double-click still leaves it open
+    assert s.expanded.contains(1)
+    tree_press(mut s, t, 0, row) // going back to an open folder keeps it open
+    assert s.expanded.contains(0) && s.root == 0
+    tree_press(mut s, t, 2, row)
+    assert !s.expanded.contains(2) && s.root == 0
+    // The arrow, drawn 20 px into the row at level 1, closes without moving.
+    tree_press(mut s, t, 1, Press { x: EDGE + 12.0 + 20.0 + 8.0, ..row })
+    assert !s.expanded.contains(1) && s.root == 0 && s.selected.contains(2)
+    tree_press(mut s, t, 1, Press { ctrl: true, ..row })
+    assert !s.expanded.contains(1)
+}

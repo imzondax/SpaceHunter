@@ -242,8 +242,45 @@ const READ_BUF: u64 = 1_048_576
 @derive(Copy, Eq, Hash) struct SameKey { size: u64, a: u64, b: u64, c: u64, d: u64 }
 struct Hashed { hash: [u8; 32], id: Option<(u32, u64)> }
 
-/// Size -> first/last 4 KiB hash -> full BLAKE3. Progress counts hashed bytes.
-pub fn find_duplicates(t: Tree, min_size: u64, p: Progress) -> Vec<DupGroup> needs { Win, std.tasks.Tasks } {
+const REC: u64 = 48
+// shortcut: past this size (about 2.8 million hashes) the saved hashes start over, drop only the oldest if anyone gets there.
+const KNOWN_MAX: u64 = 134_217_728
+
+/// Hashes from earlier hunts, and the file new ones are added to as they finish, so a stopped hunt goes on where it was.
+/// A record is 16 bytes of `file_key`, then the 32 hash bytes.
+struct Known { at: Map<(u64, u64), [u8; 32]>, file: u64 }
+
+fn Known.open(path: Option<str>) -> Known needs { Win, std.sys.Fs } {
+    let at: Map<(u64, u64), [u8; 32]> = Map.new()
+    let .Some(f) = path else { return Known { at, file: INVALID_HANDLE } }
+    if (try std.sys.Fs.read(f)).ok() is .Some(b) {
+        let whole = if b.len() > KNOWN_MAX { 0 } else { b.len() / REC * REC }
+        // A record cut short by a crash would shift every later one.
+        if whole != b.len() { let _ = try std.sys.Fs.write(f, b.view_range(0, whole).to_vec()) }
+        let i: u64 = 0
+        while i < whole {
+            let hash: [u8; 32] = [0; 32]
+            for k in 0..32 { hash[k] = b[i + 16 + k] }
+            at.insert((le64(b, i), le64(b, i + 8)), hash)
+            i += REC
+        }
+    }
+    let _ = try std.sys.Fs.create_dir(parent_of(f))
+    Known { at, file: Win.create_file(wide(f), 4, SHARE_ALL, .None, 4, 0x80, 0) } // FILE_APPEND_DATA, OPEN_ALWAYS
+}
+
+/// Names a file's content without reading it: its id, size and exact dates. Any write changes it.
+fn file_key(i: FileInfo, full: bool) -> [u8; 32] {
+    let h = std.hash.Blake3.new()
+    h.update(std.bytes.of_str("$full ${i.volume} ${i.index_high} ${i.index_low} ${i.size_high} ${i.size_low} ${i.times[0]} ${i.times[1]} ${i.times[4]} ${i.times[5]}"))
+    h.finish()
+}
+
+/// Size -> first/middle/last 4 KiB hash -> full BLAKE3. Progress counts hashed bytes.
+/// `known`: the file that keeps hashes between hunts.
+pub fn find_duplicates(t: Tree, min_size: u64, p: Progress, known: Option<str>) -> Vec<DupGroup> needs { Win, std.tasks.Tasks, std.sys.Fs } {
+    let saved = Known.open(known)
+    defer if saved.file != INVALID_HANDLE { close_handle(saved.file) }
     let all: Vec<Cand> = []
     for i in 0..t.nodes.len() {
         let n = t.nodes[i]
@@ -254,23 +291,24 @@ pub fn find_duplicates(t: Tree, min_size: u64, p: Progress) -> Vec<DupGroup> nee
     for i in 0..all.len() {
         if (i > 0 && all[i - 1].size == all[i].size) || (i + 1 < all.len() && all[i + 1].size == all[i].size) { cands.push(all[i]) }
     }
-    // The first pass is mostly waiting on file opens (disk and virus scanner), not reading: SSDs answer many at
-    // once. Spinning disks would seek back and forth, so they get one worker per core.
-    let ssd = seek_penalty(t.nodes[0].name) == .Some(false)
+    // Folder order, not size order: neighbours sit close together on the disk, so a spinning one seeks less.
+    cands.sort_by { a, b => a.node.cmp(b.node) }
     let groups: Vec<DupGroup> = []
     let need_full: Vec<Cand> = []
-    for g in hash_stage(t, cands, false, if ssd { 64 } else { std.tasks.Tasks.width() }, p) {
+    // The first pass is mostly waiting on file opens (disk and virus scanner), not reading: drives answer many at once.
+    for g in hash_stage(t, cands, false, 64, saved, p) {
         // Files up to 2*PART were read whole in the partial stage.
         if g.size <= 2 * PART { groups.push(g.clone()) }
         else { for f in g.files { need_full.push(Cand { size: g.size, node: f }) } }
     }
-    for g in hash_stage(t, need_full, true, std.tasks.Tasks.width(), p) { groups.push(g.clone()) }
+    need_full.sort_by { a, b => a.node.cmp(b.node) }
+    for g in hash_stage(t, need_full, true, std.tasks.Tasks.width(), saved, p) { groups.push(g.clone()) }
     groups.sort_by { a, b => (b.size * (b.files.len() - 1)).cmp(a.size * (a.files.len() - 1)) }
     groups
 }
 
-fn hash_stage(t: Tree, items: Vec<Cand>, full: bool, workers: u64, p: Progress) -> Vec<DupGroup> needs { Win, std.tasks.Tasks } {
-    let hashed = std.tasks.for_n_bounded(items.len(), workers, { k => if p.cancelled() { Option.None } else { hash_file(t.path(items[k].node), items[k].size, full, p) } })
+fn hash_stage(t: Tree, items: Vec<Cand>, full: bool, workers: u64, saved: Known, p: Progress) -> Vec<DupGroup> needs { Win, std.tasks.Tasks } {
+    let hashed = std.tasks.for_n_bounded(items.len(), workers, { k => if p.cancelled() { Option.None } else { hash_file(t.path(items[k].node), items[k].size, full, saved, p) } })
     // Hard links are one file under several names: deleting one frees nothing, so keep the first name only.
     let seen: Set<(u32, u64)> = Set.new()
     let at: Map<SameKey, u64> = Map.new()
@@ -294,22 +332,34 @@ fn hash_stage(t: Tree, items: Vec<Cand>, full: bool, workers: u64, p: Progress) 
 /// Online-only (cloud placeholder) or offline files: reading them makes Windows download them first.
 fn online_only(n: Node) -> bool { n.attrs & (0x1000 | 0x4_0000 | 0x40_0000) != 0 }
 
-/// Hash of the whole file (full) or of its first and last PART bytes, plus the file's id: the same for every name
+/// Hash of the whole file (full) or of its first, middle and last PART bytes, plus the file's id: the same for every name
 /// of one file (hard links). None when it can't be read, or is no longer `size` bytes.
-fn hash_file(path: str, size: u64, full: bool, p: Progress) -> Option<Hashed> needs { Win } {
-    let f = Win.create_file(wide(path), 0x8000_0000, SHARE_ALL, .None, OPEN_EXISTING, 0x0800_0000, 0)
-    if f == INVALID_HANDLE { return .None }
-    defer close_handle(f)
+fn hash_file(path: str, size: u64, full: bool, saved: Known, p: Progress) -> Option<Hashed> needs { Win } {
+    let name = wide(path)
     let info = FileInfo {}
-    let known = Win.file_info(f, mut info) != 0
+    // Attributes only: unlike opening it for reading, this does not make the virus scanner read the file.
+    let a = Win.create_file(name, 0x80, SHARE_ALL, .None, OPEN_EXISTING, 0, 0)
+    if a == INVALID_HANDLE { return .None }
+    let known = Win.file_info(a, mut info) != 0
+    close_handle(a)
     if known && ((info.size_high.to_u64() << 32) | info.size_low.to_u64()) != size { return .None }
     let id: Option<(u32, u64)> = if known { .Some((info.volume, (info.index_high.to_u64() << 32) | info.index_low.to_u64())) } else { .None }
-    let h = std.hash.Blake3.new()
+    let key = file_key(info, full)
+    if known && saved.at.get_view((le64(key, 0), le64(key, 8))) is .Some(hash) {
+        let _ = p.files.fetch_add(1, .Relaxed)
+        return .Some(Hashed { hash, id })
+    }
     let whole = full || size <= 2 * PART
+    let f = Win.create_file(name, 0x8000_0000, SHARE_ALL, .None, OPEN_EXISTING, if whole { 0x0800_0000 } else { 0x1000_0000 }, 0)
+    if f == INVALID_HANDLE { return .None }
+    defer close_handle(f)
+    let h = std.hash.Blake3.new()
     let buf = std.Vec.zeroed_u8(if full { std.num.min(size, READ_BUF) } else { PART })
-    let left = if whole { size } else { PART }
-    let tail = !whole
-    while true {
+    let spots: Vec<u64> = if whole { [0] } else { [0, (size - PART) / 2, size - PART] }
+    for at in spots {
+        let pos: i64 = 0
+        if at > 0 && Win.seek(f, at.to_i64(), mut pos, 0) == 0 { return .None }
+        let left = if whole { size } else { PART }
         while left > 0 {
             if p.cancelled() { return .None }
             let got: u32 = 0
@@ -319,14 +369,19 @@ fn hash_file(path: str, size: u64, full: bool, p: Progress) -> Option<Hashed> ne
             left -= got.to_u64()
             let _ = p.bytes.fetch_add(got.to_u64(), .Relaxed)
         }
-        if !tail { break }
-        tail = false
-        left = PART
-        let pos: i64 = 0
-        if Win.seek(f, (size - PART).to_i64(), mut pos, 0) == 0 { return .None }
+    }
+    let hash = h.finish()
+    // Keep it only if nobody wrote to the file meanwhile. One small append per record, so workers never mix.
+    let after = FileInfo {}
+    if saved.file != INVALID_HANDLE && known && Win.file_info(f, mut after) != 0 && file_key(after, full) == key {
+        let rec: Vec<u8> = Vec.with_capacity(REC)
+        for k in 0..16 { rec.push(key[k]) }
+        for k in 0..32 { rec.push(hash[k]) }
+        let put: u32 = 0
+        let _ = Win.write_file(saved.file, rec, REC.to_u32(), mut put, .None)
     }
     let _ = p.files.fetch_add(1, .Relaxed)
-    .Some(Hashed { hash: h.finish(), id })
+    .Some(Hashed { hash, id })
 }
 
 /// Matches a current tree against an older snapshot by path.

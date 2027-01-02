@@ -731,21 +731,7 @@ pub fn handle(mut s: App, t: Tree, live: Live, move m: Msg, mut cmds: ui.Cmds<Ms
             s.hover_x = x
             s.hover_y = y
         }
-        .TreeRow(k, p) => if k < s.rows.len() {
-            let (i, lvl) = s.rows[k]
-            let x0 = 6.0 + lvl.to_f32() * 14.0
-            let dir = i == SYS_ROW || (t.nodes[i.to_u64()].is_dir() && t.nodes[i.to_u64()].child_count > 0)
-            if p.right { if i != SYS_ROW { open_entry(mut s, i, p) } }
-            else if dir && (i == SYS_ROW || p.twice || (p.x >= x0 - 2.0 && p.x < x0 + 18.0)) { toggle(mut s, i) }
-            else if i != SYS_ROW {
-                click(mut s, [r.0 for r in s.rows if r.0 != SYS_ROW], i, p)
-                // The tree's selection is the folder that Explore, Breakdown and Files cover.
-                if !p.ctrl && !p.shift {
-                    let scope = if t.nodes[i.to_u64()].is_dir() { i } else { t.nodes[i.to_u64()].parent }
-                    if scope != NONE { go_to(mut s, scope) }
-                }
-            }
-        }
+        .TreeRow(k, p) => if k < s.rows.len() { tree_press(mut s, t, k, p) }
         .FileRow(k, p) => if k < s.results.len() { file_press(mut s, t, s.results[k], [i for i in s.results], p, .Entry(s.results[k])) }
         .DupRow(k, p) => if k < s.dup_rows.len() && s.dup_rows[k].file != NONE {
             let d = s.dup_rows[k]
@@ -860,6 +846,11 @@ pub fn handle(mut s: App, t: Tree, live: Live, move m: Msg, mut cmds: ui.Cmds<Ms
                 s.bin_freed = .None
                 let _ = live.jobs.send(.EmptyBin(root))
             }
+            .Update { update, installed } => if installed {
+                s.updating = true
+                s.status = "Downloading SpaceHunter ${update.version}…"
+                let _ = live.jobs.send(.GetUpdate(update))
+            } else { open_release_page(update.version) }
             .None => {}
         }
     }
@@ -894,6 +885,26 @@ fn open_entry(mut s: App, i: u32, p: Press) {
     s.menu = .Entry(i)
     s.menu_x = p.x
     s.menu_y = p.y
+}
+
+/// A press on a tree row. The arrow only opens or closes; anywhere else also selects.
+fn tree_press(mut s: App, t: Tree, k: u64, p: Press) {
+    let (i, lvl) = s.rows[k]
+    let x0 = EDGE + 12.0 + 6.0 + lvl.to_f32() * 14.0 // presses are in window coordinates
+    let dir = i == SYS_ROW || (t.nodes[i.to_u64()].is_dir() && t.nodes[i.to_u64()].child_count > 0)
+    if p.right { if i != SYS_ROW { open_entry(mut s, i, p) } }
+    else if dir && (i == SYS_ROW || (p.x >= x0 - 2.0 && p.x < x0 + 18.0)) { toggle(mut s, i) }
+    else if i != SYS_ROW {
+        click(mut s, [r.0 for r in s.rows if r.0 != SYS_ROW], i, p)
+        // The tree's selection is the folder that Explore, Breakdown and Files cover.
+        if !p.ctrl && !p.shift {
+            // An open folder closes only when it is already the one shown, so going back to it keeps the tree as it is.
+            // The second press of a double-click must not undo the first.
+            if dir && !p.twice && (i == s.root || !s.expanded.contains(i)) { toggle(mut s, i) }
+            let scope = if t.nodes[i.to_u64()].is_dir() { i } else { t.nodes[i.to_u64()].parent }
+            if scope != NONE { go_to(mut s, scope) }
+        }
+    }
 }
 
 /// A press on a row of Files or Duplicates: the tick box, the row, a double-click (shows it in Explorer) or the menu.
@@ -1050,7 +1061,7 @@ fn drag_card(mut s: App, live: Live, sec: u8, k: u64, kind: ui.DragKind, dx: f32
 
 // ---------- results from the workers ----------
 
-pub fn arrive(mut s: App, t: Tree, live: Live, move d: Done) needs { Win, std.sys.Fs, std.sys.Clock } {
+pub fn arrive(mut s: App, t: Tree, live: Live, move d: Done) needs { Win, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     match d {
         .Scanned { id, tree } => {
             s.slots[id % 4] = false
@@ -1086,6 +1097,21 @@ pub fn arrive(mut s: App, t: Tree, live: Live, move d: Done) needs { Win, std.sy
                 s.status = "Recycle Bin emptied: ${fmt_size(freed)} freed"
                 refresh_home(mut s, live)
             } else { s.status = why }
+        }
+        .UpdateChecked(found) => {
+            s.updating = false
+            // Another question is open: this one waits until the next start.
+            if found is .Some(update) && s.dialog is .None {
+                s.menu = .None
+                s.dialog = .Update { update, installed: is_installed() }
+            }
+        }
+        .UpdateFetched(r) => {
+            s.updating = false
+            match r {
+                .Ok(f) => if s.del.on { s.status = "Still deleting: start SpaceHunter again to update" } else if run_setup(f) { s.quit = true } else { s.status = "The update could not be started" }
+                .Err(why) => s.status = "Update failed: $why"
+            }
         }
     }
     let _ = t

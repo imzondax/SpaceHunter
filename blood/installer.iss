@@ -1,6 +1,7 @@
 ; SpaceHunter, KG Tech
 ; Build spacehunter.exe first, then: ISCC installer.iss
-#define Preview "0.1.0-preview.2"
+; The same as VERSION in update.blood
+#define Preview "0.1.0-preview.3"
 
 [Setup]
 AppId=no.kgtech.spacehunter
@@ -8,7 +9,7 @@ AppName=SpaceHunter
 AppVersion={#Preview}
 AppPublisher=KG Tech
 AppPublisherURL=https://github.com/imzondax/SpaceHunter
-VersionInfoVersion=0.1.0.2
+VersionInfoVersion=0.1.0.3
 ; Per user, without administrator rights.
 PrivilegesRequired=lowest
 DefaultDirName={autopf}\SpaceHunter
@@ -44,3 +45,11 @@ Name: "{autodesktop}\SpaceHunter"; Filename: "{app}\spacehunter.exe"; Tasks: des
 
 [Run]
 Filename: "{app}\spacehunter.exe"; Description: "{cm:LaunchProgram,SpaceHunter}"; Flags: nowait postinstall skipifsilent
+; SpaceHunter's own update installs silently and asks for this.
+Filename: "{app}\spacehunter.exe"; Flags: nowait skipifnotsilent; Check: Reopen
+
+[Code]
+function Reopen: Boolean;
+begin
+  Result := ExpandConstant('{param:reopen|0}') = '1';
+end;

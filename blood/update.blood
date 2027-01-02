@@ -1,0 +1,88 @@
+/// Looks for a newer release on GitHub and fetches its installer. The window asks before anything is downloaded.
+namespace spacehunter
+
+/// Must match Preview in installer.iss, or an updated program keeps asking.
+pub const VERSION: str = "0.1.0-preview.3"
+const RELEASES: str = "https://api.github.com/repos/imzondax/SpaceHunter/releases?per_page=10"
+const PAGE: str = "https://github.com/imzondax/SpaceHunter/releases"
+
+@derive(std.Json) struct Asset { name: str, browser_download_url: str, digest: Option<str> }
+@derive(std.Json) struct Release { tag_name: str, assets: Vec<Asset> }
+
+pub struct Update { pub version: str, pub url: str, pub sha256: str }
+
+/// "v1.2.3-preview.4" as numbers that compare in order; a finished version comes after its previews.
+fn version_key(text: str) -> Option<[i64; 4]> {
+    let v = if text.starts_with("v") { text[1..text.len()].clone() } else { text.clone() }
+    let key: [i64; 4] = [0, 0, 0, std.i64.MAX]
+    let k: u64 = 0
+    for part in v.replace("-preview.", ".p").split(".") {
+        if k > 3 || (k == 3) != part.starts_with("p") { return .None }
+        let .Some(n) = whole(if k == 3 { part[1..part.len()].clone() } else { part.clone() }) else { return .None }
+        if n < 0 { return .None }
+        key[k] = n
+        k += 1
+    }
+    if k < 3 { .None } else { .Some(key) }
+}
+fn later(a: [i64; 4], b: [i64; 4]) -> bool {
+    for k in 0..4u64 { if a[k] != b[k] { return a[k] > b[k] } }
+    false
+}
+
+/// The newest release after `have` with an installer whose checksum GitHub lists.
+fn newest(json: str, have: str) -> Option<Update> {
+    let .Some(best) = version_key(have) else { return .None }
+    let list = std.json.decode<Vec<Release>>(json) catch { _ => return .None }
+    let out: Option<Update> = .None
+    for r in list {
+        let .Some(key) = version_key(r.tag_name) else { continue }
+        if !later(key, best) { continue }
+        for a in r.assets {
+            let digest = a.digest ?? ""
+            if a.name.ends_with("-setup.exe") && a.browser_download_url.starts_with("$PAGE/download/") && digest.starts_with("sha256:") {
+                best = key
+                // Written from the numbers: it becomes part of a file name.
+                let version = "${key[0]}.${key[1]}.${key[2]}${if key[3] == std.i64.MAX { "" } else { "-preview.${key[3]}" }}"
+                out = .Some(Update { version, url: a.browser_download_url.clone(), sha256: digest[7..digest.len()].clone() })
+            }
+        }
+    }
+    out
+}
+
+fn temp_file(name: str) -> str needs { Win } { join(env_var("TEMP") ?? ".", name) }
+
+/// Quiet on every failure: being offline is no news.
+pub fn check_update() -> Option<Update> needs { Win, std.sys.Fs } {
+    let _ = Win.delete_file(wide(temp_file("SpaceHunter-$VERSION-setup.exe"))) // what the last update left
+    let f = temp_file("SpaceHunter-releases.json")
+    if Win.download(.None, wide_text(RELEASES), wide(f), 0, .None) != 0 { return .None }
+    let text: Option<str> = try std.sys.Fs.read_text(f)
+    let _ = Win.delete_file(wide(f))
+    newest(text?, VERSION)
+}
+
+/// Downloads the installer and checks it against GitHub's checksum. Gives its path.
+pub fn fetch_update(u: Update) -> str needs { Win, std.sys.Fs } fails { Failed } {
+    let f = temp_file("SpaceHunter-${u.version}-setup.exe")
+    if Win.download(.None, wide_text(u.url), wide(f), 0, .None) != 0 { fail Failed { text: "the download did not finish" } }
+    let b = std.sys.Fs.read(f) catch { e => fail Failed { text: io_text(e) } }
+    let sum = std.crypto.sha256(b.view_of())
+    if std.enc.hex_str(sum) != std.text.ascii_lower_str(u.sha256) {
+        let _ = Win.delete_file(wide(f))
+        fail Failed { text: "the downloaded file is damaged" }
+    }
+    f
+}
+
+/// Put here by the installer, so a newer installer can replace it. A lone spacehunter.exe can't be.
+pub fn is_installed() -> bool needs { Win, std.sys.Process } {
+    let exe = std.sys.Process.self_path() catch { _ => return false }
+    path_exists(join(parent_of(exe), "unins000.exe"))
+}
+
+pub fn open_release_page(version: str) needs { Win } { let _ = Win.shell_execute(.None, wide_text("open"), wide_text("$PAGE/tag/v$version"), .None, .None, 1) }
+
+/// Starts the installer, which opens SpaceHunter again when it is done.
+pub fn run_setup(path: str) -> bool needs { Win } { Win.shell_execute(.None, wide_text("open"), wide(path), .Some(wide_text("/SILENT /NORESTART /reopen=1")), .None, 1) > 32 }

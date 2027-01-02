@@ -29,7 +29,7 @@ namespace spacehunter
 
 pub fn main() -> u8 {
     provide { std.sys.Host, Win, Shim, ui.WindowHost, ui.desktop.Host.Live, std.tasks.PoolTasks } {
-        cli.run_as("spacehunter", "0.1.0", { (c: Cli) -> u8 =>
+        cli.run_as("spacehunter", VERSION, { (c: Cli) -> u8 =>
             if c.path.is_none() && c.load.is_none() {
                 run_gui(c.open)
                 return 0
@@ -108,7 +108,7 @@ fn run_cli(c: Cli) needs { Win, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, s
     let dupes: Option<Vec<DupGroup>> = .None
     if c.dupes {
         let .Some(min) = parse_size(c.dupes_min) else { fail Failed { text: "bad --dupes-min" } }
-        dupes = .Some(find_duplicates(tree, min, Progress.new()))
+        dupes = .Some(find_duplicates(tree, min, Progress.new(), app_file("hashes.bin")))
     }
     let stats = Stats.compute(tree, cats, 0, mode, c.top, at)
     let fmt = c.format ?? Format.from_ext(c.output ?? "") ?? Format.Text

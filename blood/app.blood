@@ -63,6 +63,8 @@ pub enum Dialog {
     Confirm { permanent: bool, items: Vec<u32>, risky: u64 }
     Rename { node: u32, name: str }
     EmptyBin { root: str }
+    /// A newer version is out. `installed`: the installer can replace this copy.
+    Update { update: Update, installed: bool }
 }
 
 /// Something that grows while a worker runs, and when it began.
@@ -219,6 +221,8 @@ pub struct App {
     pub scan_goal: u64 = 0
     pub home: Option<Home> = .None
     pub home_busy: bool = false
+    /// Looking for a newer version, or downloading it.
+    pub updating: bool = false
     pub admin: bool = false
     pub admin_tip: bool = false
     /// The home card being dragged: (section, card), pointer travel, and the card it is over.
@@ -280,6 +284,8 @@ pub enum Job {
     Home
     Delete { todo: Vec<Doomed>, permanent: bool, tree_id: (i64, u64) }
     EmptyBin(str)
+    CheckUpdate
+    GetUpdate(Update)
     Stop
 }
 pub struct Doomed { pub node: u32, pub path: str, pub link: bool, pub dir: bool, pub size: u64 }
@@ -291,6 +297,9 @@ pub enum Done {
     Home(Home)
     Deleted { permanent: bool, tree_id: (i64, u64), out: Vec<(u32, str)> }
     Emptied { freed: u64, why: str }
+    UpdateChecked(Option<Update>)
+    /// The installer is on disk, or why it is not.
+    UpdateFetched(Result<str, str>)
 }
 
 /// A change to the tree itself; applied when no job is reading it.

@@ -72,6 +72,7 @@ pub shareable extern service Win {
     fn is_admin() -> i32 = "IsUserAnAdmin"
     fn system_flag(action: u32, n: u32, mut on: i32, notify: u32) -> i32 = "SystemParametersInfoW"
     fn exit(code: u32) = "ExitProcess"
+    fn download(caller: Option<WinAddr>, @ptr url: [u16], @ptr file: [u16], reserved: u32, status: Option<WinAddr>) -> i32 = "URLDownloadToFileW"
 }
 
 /// An environment variable that is set and not empty. (std.sys.Env is not allowed in worker tasks.)

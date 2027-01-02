@@ -20,6 +20,10 @@ The app is not signed, so Windows may warn you the first time.
 
 **This is a preview.** It can move files to the Recycle Bin and delete them permanently. It asks first, but check the list before you say yes. These parts have had little or no testing: the file dialogs, emptying the Recycle Bin, and dropping a folder on the window.
 
+SpaceHunter checks this page for a newer version at every start, and asks before it updates.
+
+The first duplicate hunt on a big hard disk can take hours. Finished work is saved, so you can stop and go on later.
+
 Run as administrator for faster scans of whole NTFS drives: it then reads the drive's index directly.
 
 ## Build it yourself

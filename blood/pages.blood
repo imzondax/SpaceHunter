@@ -258,7 +258,7 @@ fn dup_tab(s: App, t: Tree, live: Live, mut v: ui.View<Msg>) needs { std.sys.Clo
                 input(mut v, "min", "Smallest file to compare", s.dup_min, "250MB", .Fixed(76.0), { move x => Msg.DupMin(x) })
             }
             gap(mut v, "d", 18.0)
-            btn(mut v, "go", "Start the hunt", .Accent, "Files of the same size are compared by a quick hash of their first and last 4 KB,\nthen by a full BLAKE3 hash of their content. Only identical files are matched.", .Hunt, true, 40.0)
+            btn(mut v, "go", "Start the hunt", .Accent, "Files of the same size are compared by a quick hash of their first, middle and last 4 KB,\nthen by a full BLAKE3 hash of their content. Only identical files are matched.", .Hunt, true, 40.0)
         }
         return
     }
@@ -569,6 +569,11 @@ fn dialog(s: App, t: Tree, mut v: ui.View<Msg>) {
                         note(mut v, "a", "This permanently deletes everything you and other apps deleted earlier on this drive.", 14.0, WEAK)
                         label(mut v, "b", "It can't be undone.", 14.0, DANGER)
                         answers(mut v, "No", "Yes, empty it", .Danger)
+                    }
+                    .Update { update, installed } => {
+                        title(mut v, "t", "Update to ${update.version}?", 20.0)
+                        note(mut v, "a", "A new version of SpaceHunter is out. You have $VERSION. ${if installed { "SpaceHunter downloads the update, closes, and opens again when it is installed." } else { "This opens the download page in your browser." }}", 14.0, WEAK)
+                        answers(mut v, "Not now", if installed { "Update" } else { "Open page" }, .Accent)
                     }
                     .Rename { node: _, name } => {
                         title(mut v, "t", "Rename", 20.0)

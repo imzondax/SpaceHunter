@@ -77,6 +77,8 @@ fn window(live: Live, open: Option<str>) needs { Win, Shim, ui.WindowHost, ui.de
     let s = new_app()
     let tree = Tree.new("", 0)
     refresh_home(mut s, live)
+    s.updating = true
+    let _ = live.jobs.send(.CheckUpdate)
     if open is .Some(p) {
         s.path = absolute(p)
         start_scan(mut s, live)
@@ -130,7 +132,7 @@ fn pass(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: App, tree: Tree, live: Li
             })
             sh.on_close(.CloseAsked)
             sh.on_change({ i => Msg.Resized(i.w, i.h, i.focused) })
-            let busy = s.scan.on || s.hunt.on || s.del.on || s.emptying || s.home_busy
+            let busy = s.scan.on || s.hunt.on || s.del.on || s.emptying || s.home_busy || s.updating
             // Smooth while something moves; otherwise only often enough for the counts.
             if s.moving() { sh.every("frame", std.time.millis(16), .Tick) } else if busy { sh.every("poll", std.time.millis(100), .Tick) }
         },

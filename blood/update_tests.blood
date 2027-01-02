@@ -1,0 +1,28 @@
+namespace spacehunter
+
+fn release(tag: str, name: str, url: str, digest: str) -> str { "{\"tag_name\":\"$tag\",\"draft\":false,\"author\":{\"id\":1},\"assets\":[{\"name\":\"spacehunter.exe\",\"size\":1,\"browser_download_url\":\"$PAGE/download/x.exe\",\"digest\":null},{\"name\":\"$name\",\"browser_download_url\":\"$url\",\"digest\":$digest}]}" }
+fn good(v: str) -> str { release("v$v", "SpaceHunter-$v-setup.exe", "$PAGE/download/v$v/s.exe", "\"sha256:AB\"") }
+fn offered(json: str, have: str) -> str { if newest(json, have) is .Some(u) { u.version.clone() } else { "" } }
+
+test "versions compare in order" {
+    let order: Vec<str> = ["0.1.0-preview.2", "v0.1.0-preview.10", "0.1.0", "0.1.1-preview.1", "0.2.0", "1.0.0"]
+    for i in 1..order.len() {
+        let (.Some(a), .Some(b)) = (version_key(order[i]), version_key(order[i - 1])) else { assert false; return }
+        assert later(a, b) && !later(b, a) && !later(a, a)
+    }
+    for bad in ["", "v1", "1.2", "1.2.x", "1.2.3.4", "1.2.3-beta.1", "1.2.3-preview.", "1.2.-3", "1.2.3-preview.1.2"] { assert version_key(bad) is .None }
+}
+
+test "only a newer release with a checked installer from our page is offered" {
+    let two = "[${good("0.1.0-preview.4")},${good("0.1.0-preview.12")},${good("0.1.0-preview.3")}]"
+    assert offered(two, "0.1.0-preview.3") == "0.1.0-preview.12"
+    assert offered(two, "0.1.0-preview.12") == "" && offered(two, "0.1.0") == ""
+    assert offered("[${release("v9.0.0", "a-setup.exe", "https://example.com/a-setup.exe", "\"sha256:AB\"")}]", "0.1.0") == ""
+    assert offered("[${release("v9.0.0", "a-setup.exe", "$PAGE/download/a", "null")}]", "0.1.0") == ""
+    assert offered("[${release("v9.0.0", "other.exe", "$PAGE/download/a", "\"sha256:AB\"")}]", "0.1.0") == ""
+    assert offered("{\"message\":\"API rate limit exceeded\"}", "0.1.0") == "" && offered("", "0.1.0") == ""
+}
+
+test "the installer has the program's version" {
+    provide { std.sys.Host } { assert std.sys.Fs.read_text("installer.iss")?.contains("#define Preview \"$VERSION\"") }
+}
