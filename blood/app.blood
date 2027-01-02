@@ -198,6 +198,8 @@ pub struct App {
     pub del_total: Sum = Sum {}
     /// Copies are being deleted, each compared with the one that stays first.
     pub del_compare: bool = false
+    pub del_work: u64 = 0
+    pub del_recycles: bool = false
     /// Last finished delete: (permanent, done, bytes, failed).
     pub last_delete: Option<(bool, u64, u64, u64)> = .None
     pub emptying: bool = false
@@ -282,6 +284,8 @@ pub struct Live {
     pub scans: Vec<Progress>
     pub hunt: Progress
     pub del: Progress
+    /// How far the delete is, in `bytes`: bytes read while comparing copies, else files deleted. Of `App.del_work`.
+    pub work: Progress
     pub hunt_done: Atomic<bool>
 }
 
@@ -297,7 +301,8 @@ pub enum Job {
     Stop
 }
 /// `same_as`: the copy that stays; the item goes only if its content is the same. "" for no check.
-pub struct Doomed { pub node: u32, pub path: str, pub link: bool, pub dir: bool, pub size: u64, pub same_as: str = "" }
+/// `work`: its part of the progress bar, in the unit of `Live.work`.
+pub struct Doomed { pub node: u32, pub path: str, pub link: bool, pub dir: bool, pub size: u64, pub same_as: str = "", pub work: u64 = 1 }
 
 /// What came back from a worker.
 pub enum Done {

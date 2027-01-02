@@ -217,15 +217,17 @@ test "likely duplicates: listed by name and size, but only real copies are delet
         // The kept copy itself ticked: another one stays instead.
         assert copies_that_stay(t, g, [keep], [keep]).get(keep)? != keep
         let todo: Vec<Doomed> = []
-        for i in items { todo.push(Doomed { node: i, path: t.path(i), link: false, dir: false, size: 10_000, same_as: t.path(stays.get(i)?) }) }
-        let out = delete_all(todo, true, Progress.new(), .None)
+        for i in items { todo.push(Doomed { node: i, path: t.path(i), link: false, dir: false, size: 10_000, same_as: t.path(stays.get(i)?), work: 10_000 }) }
+        let work = Progress.new()
+        let out = delete_all(todo, true, Progress.new(), work, .None)
+        assert work.counts().bytes == 40_000
         assert out.len() == 4
         assert !path_exists("$d\\a\\b\\ONE.mp4") && path_exists("$d\\a\\one.mp4")
         assert path_exists("$d\\c\\one.mp4") != path_exists("$d\\f\\one.mp4") && path_exists("$d\\e\\one.mp4")
         assert out.filter({ x => x.1 == "" }).len() == 2 && out.any({ x => x.1.ends_with(DIFFERS) })
         // The copy that stays is gone: nothing may be deleted on its word.
         let lone = find(t, "two.mp4")
-        let last = delete_all([Doomed { node: lone, path: t.path(lone), link: false, dir: false, size: 10_000, same_as: "$d\\gone.mp4" }], true, Progress.new(), .None)
+        let last = delete_all([Doomed { node: lone, path: t.path(lone), link: false, dir: false, size: 10_000, same_as: "$d\\gone.mp4" }], true, Progress.new(), Progress.new(), .None)
         assert last[0].1 != "" && path_exists("$d\\a\\b\\two.mp4")
         std.sys.Fs.remove_tree(d)?
     }

@@ -1,7 +1,7 @@
 ; SpaceHunter, KG Tech
 ; Build spacehunter.exe first, then: ISCC installer.iss
 ; The same as VERSION in update.blood
-#define Preview "0.1.0-preview.7"
+#define Preview "0.1.0-preview.8"
 
 [Setup]
 AppId=no.kgtech.spacehunter
@@ -9,7 +9,7 @@ AppName=SpaceHunter
 AppVersion={#Preview}
 AppPublisher=KG Tech
 AppPublisherURL=https://github.com/imzondax/SpaceHunter
-VersionInfoVersion=0.1.0.7
+VersionInfoVersion=0.1.0.8
 ; Per user, without administrator rights.
 PrivilegesRequired=lowest
 DefaultDirName={autopf}\SpaceHunter

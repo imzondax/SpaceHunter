@@ -7,10 +7,10 @@ const ATTR_READONLY: u32 = 1
 
 /// Removes one entry from disk: to the Recycle Bin, or permanently.
 /// A link (junction, symlink, mount point) loses only the link itself, never what it points to.
-pub fn delete_one(path: str, link: bool, dir: bool, permanent: bool) needs { Win, std.tasks.Tasks } fails { WinError } {
+pub fn delete_one(path: str, link: bool, dir: bool, permanent: bool, work: Progress) needs { Win, std.tasks.Tasks } fails { WinError } {
     if !permanent { shell_recycle(path)? }
     else if link { if Win.remove_dir(wide(path)) == 0 { check(Win.delete_file(wide(path)))? } }
-    else if dir { remove_tree_parallel(path)? }
+    else if dir { remove_tree_parallel(path, work)? }
     else { check(Win.delete_file(wide(path)))? }
 }
 
@@ -217,8 +217,8 @@ struct Leaf { path: str, kind: LeafKind }
 
 /// Permanent delete of a folder tree: lists it without following links, deletes the files on several threads (2 on
 /// spinning disks, up to 12 on SSDs), then removes folders deepest first. Read-only files and folders are cleared
-/// and retried. Fails with the first error, but keeps going past it.
-pub fn remove_tree_parallel(root: str) needs { Win, std.tasks.Tasks } fails { WinError } {
+/// and retried. Fails with the first error, but keeps going past it. Counts each file into `work.bytes`.
+pub fn remove_tree_parallel(root: str, work: Progress) needs { Win, std.tasks.Tasks } fails { WinError } {
     let first: Option<WinError> = .None
     let dirs: Vec<str> = [root.clone()]
     let leaves: Vec<Leaf> = []
@@ -239,7 +239,11 @@ pub fn remove_tree_parallel(root: str) needs { Win, std.tasks.Tasks } fails { Wi
     // Only a confirmed SSD gets many threads; unknown drives are treated like spinning disks.
     let threads = if seek_penalty(root) == .Some(false) { std.num.min(std.num.max(std.tasks.Tasks.width(), 4), 12) } else { 2 }
     // A folder link is removed as an (empty) folder: never what it points to.
-    let codes = std.tasks.for_n_bounded(leaves.len(), threads, { i => remove_writable(leaves[i].path, leaves[i].kind == .FolderLink) })
+    let codes = std.tasks.for_n_bounded(leaves.len(), threads, { i =>
+        let c = remove_writable(leaves[i].path, leaves[i].kind == .FolderLink)
+        let _ = work.bytes.fetch_add(1, .Relaxed)
+        c
+    })
     for c in codes { if c != 0 && first.is_none() { first = .Some(WinError { code: c }) } }
     // Listed level by level, so backwards is deepest first.
     while k > 0 {

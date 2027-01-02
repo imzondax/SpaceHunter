@@ -17,7 +17,7 @@ pub fn worker(live: Live) needs { Win, std.tasks.Tasks, std.sys.Clock, std.sys.F
                 }
             }
             .Home => { let _ = live.out.send(.Home(load_home())) }
-            .Delete { todo, permanent, tree_id } => { let _ = live.out.send(.Deleted { permanent, tree_id, out: delete_all(todo, permanent, live.del, app_file("hashes.bin")) }) }
+            .Delete { todo, permanent, tree_id } => { let _ = live.out.send(.Deleted { permanent, tree_id, out: delete_all(todo, permanent, live.del, live.work, app_file("hashes.bin")) }) }
             .EmptyBin(root) => {
                 let before = disk_space(root)
                 let why = ""
@@ -35,19 +35,21 @@ pub fn worker(live: Live) needs { Win, std.tasks.Tasks, std.sys.Clock, std.sys.F
 /// Deletes each item and says why where it failed ("" = gone). Recycling is one rename per item straight into
 /// $Recycle.Bin on a fixed NTFS drive; everything else goes through the Shell.
 /// Links never take the fast move: the Shell removes only the link.
-pub fn delete_all(todo: Vec<Doomed>, permanent: bool, p: Progress, known: Option<str>) -> Vec<(u32, str)> needs { Win, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
+pub fn delete_all(todo: Vec<Doomed>, permanent: bool, p: Progress, work: Progress, known: Option<str>) -> Vec<(u32, str)> needs { Win, std.tasks.Tasks, std.sys.Clock, std.sys.Fs } {
     let saved = Known.open(if todo.any({ d => d.same_as != "" }) { known } else { .None })
     defer if saved.file != INVALID_HANDLE { close_handle(saved.file) }
     let staying: Map<str, Vec<Hashed>> = Map.new()
-    let compared = Progress.new() // its counts are of files read, not deleted
+    let planned: u64 = 0
     let out: Vec<(u32, str)> = []
     let total: u64 = 0
     for d in todo { total += d.size }
     let bins: Map<str, str> = Map.new() // drive -> its bin, "" when only the Shell may be used
     let touched: Set<str> = Set.new()
     for d in todo {
+        work.bytes.store(planned, .Relaxed) // exact again after each item: saved hashes are not read, and folders change
+        planned += d.work
         if d.same_as != "" {
-            let why = not_a_copy(d.path, d.same_as, d.size, saved, mut staying, compared)
+            let why = not_a_copy(d.path, d.same_as, d.size, saved, mut staying, work)
             if why != "" {
                 let _ = p.files.fetch_add(1, .Relaxed)
                 out.push((d.node, "${d.path}: $why"))
@@ -66,11 +68,12 @@ pub fn delete_all(todo: Vec<Doomed>, permanent: bool, p: Progress, known: Option
             }
         }
         let why = ""
-        if !gone { try { delete_one(d.path, d.link, d.dir, permanent)? } catch { e => why = "${d.path}: ${e.text()}" } }
+        if !gone { try { delete_one(d.path, d.link, d.dir, permanent, work)? } catch { e => why = "${d.path}: ${e.text()}" } }
         let _ = p.files.fetch_add(1, .Relaxed)
         let _ = p.bytes.fetch_add(d.size, .Relaxed)
         out.push((d.node, why))
     }
+    work.bytes.store(planned, .Relaxed)
     for b in touched.items_view() { recycle_bin_changed(b) }
     out
 }

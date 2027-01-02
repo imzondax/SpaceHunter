@@ -346,6 +346,54 @@ fn cleanup_tab(s: App, t: Tree, live: Live, mut v: ui.View<Msg>) {
     }
 }
 
+/// How much of the running delete is done, 0 to 1.
+fn done_share(s: App, live: Live) -> f32 { clamp32((live.work.bytes.load(.Relaxed).to_f64() / std.num.max<u64>(s.del_work, 1).to_f64()).to_f32(), 0.0, 1.0) }
+
+fn progress_bar(s: App, mut v: ui.View<Msg>, w: f32, f: f32) {
+    v.stack("bar", ui.Box { w: .Fixed(w), h: .Fixed(8.0) }) { mut v =>
+        v.describe_range(f * 100.0, 0.0, 100.0)
+        let fw = max32(w * f, 8.0)
+        paint_box(mut v, 0.0, 0.0, w, 8.0, rgb(HOVER), 4.0)
+        paint_box(mut v, 0.0, 0.0, fw, 8.0, rgb(ACCENT), 4.0)
+        // A moving sheen, so it never looks stuck.
+        if !s.still() {
+            let x = fract((s.ms - s.del.start).to_f32() / 1250.0) * w
+            let from = max32(x - 30.0, 0.0)
+            paint_box(mut v, from, 0.0, max32(min32(x, fw) - from, 0.0), 8.0, faded(WHITE, 0.24), 4.0)
+        }
+    }
+}
+
+/// "about 3 min left" from the time taken so far, or "" while it is too early to tell.
+pub fn time_left(ms: i64, f: f32) -> str {
+    if ms < 3000 || f < 0.01 || f >= 1.0 { return "" }
+    let left = (ms.to_f64() / 1000.0 * (1.0 - f.to_f64()) / f.to_f64()).to_u64()
+    if left < 60 { "under a minute left" } else if left < 5400 { "about ${(left + 30) / 60} min left" } else { "about ${(left + 1800) / 3600} h left" }
+}
+
+/// Over the bottom of every tab while something is deleted. Clean up has its own bar. Quick deletes never show it.
+fn delete_panel(s: App, live: Live, mut v: ui.View<Msg>) {
+    let ms = s.ms - s.del.start
+    if !s.del.on || ms < 400 || (s.has_tree && s.tab is .Cleanup) { return }
+    let f = done_share(s, live)
+    let n = live.del.counts().files
+    let at = live.work.bytes.load(.Relaxed)
+    let what = if s.del_compare { "Comparing, then deleting copies" } else if s.del_recycles { "Moving to the Recycle Bin" } else { "Deleting" }
+    let count = if s.del_compare { "${fmt_count(n)} of ${fmt_count(s.del_total.count)} files · ${fmt_size(std.num.min(at, s.del_work))} of ${fmt_size(s.del_work)} compared" } else { "${fmt_count(std.num.min(at, s.del_work))} of ${fmt_count(s.del_work)} files" }
+    let left = time_left(ms, f)
+    v.col("deleting", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: STATUS_H + 16.0 }, style: v.style(ui.Style { blocks_input: false }) }) { mut v =>
+        v.col("card", ui.Box { w: .Fixed(480.0), h: .Hug, gap: 8.0, pad: ui.Insets.xy(20.0, 16.0), style: v.style(ui.Style { overlay: true, bg: .Some(rgb(RAISED)), radius: 20.0, shadow_blur: 28.0, shadow_dy: 8.0, shadow_alpha: 0.43 }) }) { mut v =>
+            v.row("top", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                text_in(mut v, "what", what, strong(15.0), rgb(TEXT))
+                v.space()
+                text_in(mut v, "pc", "${(f * 100.0).to_u64()}%", strong(15.0), rgb(TEXT))
+            }
+            progress_bar(s, mut v, 440.0, f)
+            label(mut v, "count", if left == "" { count } else { "$count · $left" }, 13.0, WEAK)
+        }
+    }
+}
+
 fn junk(s: App, mut v: ui.View<Msg>, w: f32, sums: Vec<Sum>, total: Sum, t: Tree, live: Live) {
     let inner = w - 32.0
     card(mut v, "sum") { mut v =>
@@ -355,18 +403,7 @@ fn junk(s: App, mut v: ui.View<Msg>, w: f32, sums: Vec<Sum>, total: Sum, t: Tree
         gap(mut v, "d", 8.0)
         if s.del.on {
             let n = live.del.counts()
-            let f = n.files.to_f32() / std.num.max<u64>(s.del_total.count, 1).to_f32()
-            v.stack("bar", ui.Box { w: .Fixed(inner), h: .Fixed(8.0) }) { mut v =>
-                v.describe_range(f * 100.0, 0.0, 100.0)
-                let fw = max32(inner * f, 8.0)
-                paint_box(mut v, 0.0, 0.0, inner, 8.0, rgb(HOVER), 4.0)
-                paint_box(mut v, 0.0, 0.0, fw, 8.0, rgb(ACCENT), 4.0)
-                // A moving sheen, so it never looks stuck.
-                if !s.still() {
-                    let x = fract((s.ms - s.del.start).to_f32() / 1250.0) * inner
-                    paint_box(mut v, x - 30.0, 0.0, min32(x, fw) - x + 30.0, 8.0, faded(WHITE, 0.24), 4.0)
-                }
-            }
+            progress_bar(s, mut v, inner, done_share(s, live))
             label(mut v, "busy", "Cleaning… ${fmt_count(n.files)} of ${fmt_count(s.del_total.count)} items · ${fmt_size(n.bytes)} of ${fmt_size(s.del_total.bytes)}", 14.0, ACCENT)
         } else { btn(mut v, "clean", "Clean ${fmt_size(total.bytes)}", .Accent, "", .Clean, total.bytes > 0, 40.0) }
         gap(mut v, "e", 4.0)
@@ -553,7 +590,7 @@ fn dialog(s: App, t: Tree, mut v: ui.View<Msg>) {
                         if risky > 0 {
                             v.col("risk", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(12.0, 8.0), style: v.style(ui.Style { bg: .Some(mix(CARD, WARN, 0.12)), radius: 12.0 }) }) { mut v => note(mut v, "t", "${fmt_count(risky)} of them are in program, game or system folders. Deleting them can stop those apps from working.", 14.0, WARN) }
                         }
-                        if s.tab is .Duplicates { note(mut v, "same", "Each one is first compared with the copy that stays. One of each content is always kept.", 14.0, WEAK) }
+                        if s.tab is .Duplicates && items.any({ i => s.dup_files.contains(i) }) { note(mut v, "same", "Each one is first compared with the copy that stays. One of each content is always kept.", 14.0, WEAK) }
                         // Every item, name then folder, in a scrolling well.
                         v.col("well", ui.Box { w: .Fixed(440.0), h: .Hug, pad: ui.Insets.xy(12.0, 8.0), style: v.style(ui.Style { bg: .Some(rgb(PANEL)), radius: 12.0 }) }) { mut v =>
                             v.stack("fit", ui.Box { w: .Fixed(416.0), h: .Fixed(std.num.min<u64>(items.len(), 5).to_f32() * ROW_H), style: v.style(ui.Style { clip_children: true }) }) { mut v =>

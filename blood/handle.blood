@@ -577,11 +577,21 @@ fn start_delete(mut s: App, t: Tree, items: Vec<u32>, permanent: bool, live: Liv
     let todo: Vec<Doomed> = []
     let stays = if s.tab is .Duplicates { copies_that_stay(t, s.dups, items, s.kept) } else { Map.new() }
     s.del_compare = !stays.is_empty()
+    s.del_recycles = !permanent
+    s.del_work = 0
+    let read: Set<u32> = Set.new()
     s.del_total = Sum {}
     for i in items {
         if protected(t, i) { continue } // last line of defence: system files are never deleted
         let n = t.nodes[i.to_u64()]
-        todo.push(Doomed { node: i, path: t.path(i), link: n.is_link(), dir: n.is_dir(), size: n.size, same_as: match stays.get_view(i) { .Some(k) => t.path(k), .None => "" } })
+        let stay = (try stays.get(i)).ok()
+        // Comparing reads the copy, and once the one it is compared with. Otherwise every file counts as one.
+        let work = match stay {
+            .Some(k) => if read.insert(k) { n.size * 2 } else { n.size }
+            .None => std.num.max<u64>(n.files, 1)
+        }
+        s.del_work += work
+        todo.push(Doomed { node: i, path: t.path(i), link: n.is_link(), dir: n.is_dir(), size: n.size, same_as: match stay { .Some(k) => t.path(k), .None => "" }, work })
         s.del_total.count += 1
         s.del_total.bytes += n.size
     }
@@ -589,6 +599,7 @@ fn start_delete(mut s: App, t: Tree, items: Vec<u32>, permanent: bool, live: Liv
     s.last_delete = .None
     s.bin_freed = .None
     live.del.reset()
+    live.work.reset()
     s.del = Running { on: true, start: s.ms }
     let _ = live.jobs.send(.Delete { todo: move todo, permanent, tree_id: (t.scanned_at, t.nodes.len()) })
 }

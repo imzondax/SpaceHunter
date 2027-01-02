@@ -132,3 +132,10 @@ test "one click on a folder in the tree opens it" {
     tree_press(mut s, t, 1, Press { ctrl: true, ..row })
     assert !s.expanded.contains(1)
 }
+
+test "the time left is told only when there is something to go on" {
+    assert time_left(2000, 0.5) == "" && time_left(60_000, 0.001) == "" && time_left(60_000, 1.0) == ""
+    assert time_left(10_000, 0.5) == "under a minute left"
+    assert time_left(300_000, 0.5) == "about 5 min left"
+    assert time_left(3_600_000, 0.25) == "about 3 h left"
+}

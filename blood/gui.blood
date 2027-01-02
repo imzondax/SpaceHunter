@@ -50,7 +50,7 @@ pub fn run_gui(open: Option<str>) needs { Win, Shim, ui.WindowHost, ui.desktop.H
     Shim.drop_console()
     let live = Live {
         jobs: std.sync.Channel.unbounded<Job>(), out: std.sync.Channel.unbounded<Done>(), scans: [Progress.new(), Progress.new(), Progress.new(), Progress.new()]
-        hunt: Progress.new(), del: Progress.new(), hunt_done: Atomic.new(false)
+        hunt: Progress.new(), del: Progress.new(), work: Progress.new(), hunt_done: Atomic.new(false)
     }
     scope {
         // Enough that cancelled scans and a slow network drive never hold up a delete.
@@ -204,6 +204,7 @@ fn draw(s: App, t: Tree, live: Live, mut v: ui.View<Msg>) needs { std.sys.Clock 
             else if s.scan.on { scan_screen(s, live, mut v) } else { home_page(s, mut v) }
             status_bar(s, t, live, mut v)
         }
+        delete_panel(s, live, mut v)
         popup(s, t, mut v)
         dialog(s, t, mut v)
         if s.hovering is .Some(name) { drop_overlay(name, s.w, s.h, mut v) }

@@ -35,10 +35,10 @@ test "the fast move refuses links and leaves nothing behind when it fails" {
         assert (try recycle_into("$d\\no-bin", "$d\\link", 0)).is_err()
         assert path_exists("$d\\link") && path_exists("$outside\\a\\one.mp4") && !path_exists("$d\\no-bin")
         // Shell recycling refuses anything but one plain full path, before the Shell sees it.
-        assert (try delete_one("a\\one.mp4", false, false, false)).is_err()
-        assert (try delete_one("$d\\a\\*.mp4", false, false, false)).is_err()
-        assert (try delete_one("$d\\gone.txt", false, false, false)).is_err()
-        delete_one("$d\\link", true, false, true)?
+        assert (try delete_one("a\\one.mp4", false, false, false, Progress.new())).is_err()
+        assert (try delete_one("$d\\a\\*.mp4", false, false, false, Progress.new())).is_err()
+        assert (try delete_one("$d\\gone.txt", false, false, false, Progress.new())).is_err()
+        delete_one("$d\\link", true, false, true, Progress.new())?
         assert !path_exists("$d\\link") && path_exists("$outside\\a\\one.mp4")
         std.sys.Fs.remove_tree(d)?
         std.sys.Fs.remove_tree(outside)?
@@ -51,7 +51,9 @@ test "permanent delete clears read-only files and keeps what junctions point to"
         let outside = fixture("pardel-target")?
         assert run(["attrib", "+r", "$d\\a\\b\\three.txt"])
         assert run(["cmd", "/C", "mklink", "/J", "$d\\a\\link", outside.clone()])
-        remove_tree_parallel(d)?
+        let work = Progress.new()
+        remove_tree_parallel(d, work)?
+        assert work.counts().bytes > 0 // the progress bar moves inside one folder too
         assert !path_exists(d)
         assert path_exists("$outside\\a\\one.mp4") && path_exists("$outside\\node_modules\\x\\dep.js")
         std.sys.Fs.remove_tree(outside)?
