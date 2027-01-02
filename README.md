@@ -4,9 +4,13 @@ See what is filling your drives on Windows, as a map or a treemap. Find big file
 
 Built in [Blood](https://github.com/anomalyco/blood), a modern programming language, for maximum speed.
 
-[![Downloads](https://img.shields.io/github/downloads/imzondax/SpaceHunter/total?label=downloads&color=39d6b5)](../../releases) [![Latest version](https://img.shields.io/github/v/release/imzondax/SpaceHunter?label=version&color=5aa9ff)](../../releases/latest)
+<p align="center">
+  <a href="https://github.com/imzondax/SpaceHunter/releases/latest"><img src="https://img.shields.io/github/v/release/imzondax/SpaceHunter?label=version&color=5aa9ff" alt="Latest version"></a>
+  <a href="https://github.com/imzondax/SpaceHunter/releases"><img src="https://img.shields.io/github/downloads/imzondax/SpaceHunter/total?label=downloads&color=39d6b5" alt="Downloads"></a>
+</p>
+<p align="center"><b><a href="https://imzondax.github.io/SpaceHunter/">Website</a> · <a href="https://imzondax.github.io/SpaceHunter/preview.html">See every screen</a> · <a href="https://github.com/imzondax/SpaceHunter/releases/latest">Download</a></b></p>
 
-**[Website](https://imzondax.github.io/SpaceHunter/)** · **[See every screen](https://imzondax.github.io/SpaceHunter/preview.html)** · **[Download](../../releases/latest)**
+![The home screen with every drive and its free space](docs/images/home.webp)
 
 ![A scanned folder as a map](docs/images/map.webp)
 
