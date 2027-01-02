@@ -22,7 +22,7 @@ The app is not signed, so Windows may warn you the first time.
 
 SpaceHunter checks this page for a newer version at every start, and asks before it updates.
 
-Duplicate hunts list files with the same name and size in a moment. Before a copy is deleted from that list, its content is compared with the copies that stay. **Compare all contents (slow)** also finds renamed copies, but can take hours on a big hard disk. Finished work is saved, so you can stop and go on later.
+Duplicate hunts list files with the same name and size in a moment. Before a copy is deleted from that list, its content is compared with the copies that stay. Files up to 16 MB are compared in full, bigger ones at 16 spots, so a small difference can be missed: tick **Compare every byte** in the delete window for anything you can't replace. **Compare all contents (slow)** also finds renamed copies, but can take hours on a big hard disk. Finished work is saved, so you can stop and go on later.
 
 Run as administrator for faster scans of whole NTFS drives: it then reads the drive's index directly.
 

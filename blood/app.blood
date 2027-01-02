@@ -53,7 +53,7 @@ pub enum Msg {
     // Changes
     PickSnap(u64), CompareFile(str)
     // Dialogs
-    NewName(str), Yes, No
+    NewName(str), CompareWhole, Yes, No
 }
 
 /// One open question over the dimmed window.
@@ -198,6 +198,8 @@ pub struct App {
     pub del_total: Sum = Sum {}
     /// Copies are being deleted, each compared with the one that stays first.
     pub del_compare: bool = false
+    /// The user wants every byte of likely copies compared, not only spots of big files.
+    pub del_whole: bool = false
     pub del_work: u64 = 0
     pub del_recycles: bool = false
     /// Last finished delete: (permanent, done, bytes, failed).
@@ -302,7 +304,7 @@ pub enum Job {
 }
 /// `same_as`: the copy that stays; the item goes only if its content is the same. "" for no check.
 /// `work`: its part of the progress bar, in the unit of `Live.work`.
-pub struct Doomed { pub node: u32, pub path: str, pub link: bool, pub dir: bool, pub size: u64, pub same_as: str = "", pub work: u64 = 1 }
+pub struct Doomed { pub node: u32, pub path: str, pub link: bool, pub dir: bool, pub size: u64, pub same_as: str = "", pub how: Check = .Whole, pub work: u64 = 1 }
 
 /// What came back from a worker.
 pub enum Done {

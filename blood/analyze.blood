@@ -244,6 +244,16 @@ const BIG: u64 = 4_194_304
 @derive(Copy, Eq, Hash) struct SameKey { size: u64, a: u64, b: u64, c: u64, d: u64 }
 @derive(Copy) struct Hashed { hash: [u8; 32], id: Option<(u32, u64)> }
 
+/// How much of a file is read. Spots: all of it up to WHOLE_MAX, else SPOTS pieces spread from start to end, so a
+/// hard disk checks a file of any size in about 0.2 s. A difference between two spots goes unseen.
+@derive(Copy, Eq) pub enum Check { Ends, Spots, Whole }
+pub const WHOLE_MAX: u64 = 16_777_216
+pub const SPOTS: u64 = 16
+const SPOT: u64 = 65_536
+
+/// The bytes read from a file of `size` when a copy is checked.
+pub fn check_bytes(size: u64, how: Check) -> u64 { if how == .Spots && size > WHOLE_MAX { SPOTS * SPOT } else { size } }
+
 const REC: u64 = 48
 // shortcut: past this size (about 2.8 million hashes) the saved hashes start over, drop only the oldest if anyone gets there.
 const KNOWN_MAX: u64 = 134_217_728
@@ -272,9 +282,9 @@ fn Known.open(path: Option<str>) -> Known needs { Win, std.sys.Fs } {
 }
 
 /// Names a file's content without reading it: its id, size and exact dates. Any write changes it.
-fn file_key(i: FileInfo, full: bool) -> [u8; 32] {
+fn file_key(i: FileInfo, how: Check) -> [u8; 32] {
     let h = std.hash.Blake3.new()
-    h.update(std.bytes.of_str("$full ${i.volume} ${i.index_high} ${i.index_low} ${i.size_high} ${i.size_low} ${i.times[0]} ${i.times[1]} ${i.times[4]} ${i.times[5]}"))
+    h.update(std.bytes.of_str("${match how { .Ends => "false", .Whole => "true", .Spots => "spots" }} ${i.volume} ${i.index_high} ${i.index_low} ${i.size_high} ${i.size_low} ${i.times[0]} ${i.times[1]} ${i.times[4]} ${i.times[5]}"))
     h.finish()
 }
 
@@ -309,11 +319,11 @@ pub const DIFFERS: str = "not the same content as a copy that stays, so it was k
 /// "" when `path` holds the same content as a copy that stays and is a file of its own, else why it must not be deleted.
 /// `staying`: for each kept copy, its content and that of the files which turned out different. They stay too, so a
 /// later file may be a copy of one of them.
-fn not_a_copy(path: str, keep: str, size: u64, saved: Known, mut staying: Map<str, Vec<Hashed>>, p: Progress) -> str needs { Win } {
-    let .Some(b) = hash_file(path, size, true, saved, p) else { return "it could not be read or has changed since the scan" }
+fn not_a_copy(path: str, keep: str, size: u64, how: Check, saved: Known, mut staying: Map<str, Vec<Hashed>>, p: Progress) -> str needs { Win } {
+    let .Some(b) = hash_file(path, size, how, saved, p) else { return "it could not be read or has changed since the scan" }
     let stay: Vec<Hashed> = match staying.remove(keep) {
         .Some(v) => v
-        .None => match hash_file(keep, size, true, saved, p) { .Some(h) => [h], .None => { return "the copy that stays could not be read or has changed, so this one was kept" } }
+        .None => match hash_file(keep, size, how, saved, p) { .Some(h) => [h], .None => { return "the copy that stays could not be read or has changed, so this one was kept" } }
     }
     let why = DIFFERS
     for a in stay {
@@ -364,7 +374,7 @@ pub fn find_duplicates(t: Tree, within: u32, min_size: u64, p: Progress, known: 
 }
 
 fn hash_stage(t: Tree, items: Vec<Cand>, full: bool, workers: u64, saved: Known, p: Progress) -> Vec<DupGroup> needs { Win, std.tasks.Tasks } {
-    let hashed = std.tasks.for_n_bounded(items.len(), workers, { k => if p.cancelled() { Option.None } else { hash_file(t.path(items[k].node), items[k].size, full, saved, p) } })
+    let hashed = std.tasks.for_n_bounded(items.len(), workers, { k => if p.cancelled() { Option.None } else { hash_file(t.path(items[k].node), items[k].size, if full { Check.Whole } else { Check.Ends }, saved, p) } })
     // Hard links are one file under several names: deleting one frees nothing, so keep the first name only.
     let seen: Set<(u32, u64)> = Set.new()
     let at: Map<SameKey, u64> = Map.new()
@@ -390,7 +400,7 @@ fn online_only(n: Node) -> bool { n.attrs & (0x1000 | 0x4_0000 | 0x40_0000) != 0
 
 /// Hash of the whole file (full) or of its first, middle and last PART bytes, plus the file's id: the same for every name
 /// of one file (hard links). None when it can't be read, or is no longer `size` bytes.
-fn hash_file(path: str, size: u64, full: bool, saved: Known, p: Progress) -> Option<Hashed> needs { Win } {
+fn hash_file(path: str, size: u64, want: Check, saved: Known, p: Progress) -> Option<Hashed> needs { Win } {
     let name = wide(path)
     let info = FileInfo {}
     // Attributes only: unlike opening it for reading, this does not make the virus scanner read the file.
@@ -400,22 +410,26 @@ fn hash_file(path: str, size: u64, full: bool, saved: Known, p: Progress) -> Opt
     close_handle(a)
     if known && ((info.size_high.to_u64() << 32) | info.size_low.to_u64()) != size { return .None }
     let id: Option<(u32, u64)> = if known { .Some((info.volume, (info.index_high.to_u64() << 32) | info.index_low.to_u64())) } else { .None }
-    let key = file_key(info, full)
+    // A small file is read whole anyway, so its saved hash serves both.
+    let how: Check = if want == .Spots && size <= WHOLE_MAX { .Whole } else { want }
+    let key = file_key(info, how)
     if known && saved.at.get_view((le64(key, 0), le64(key, 8))) is .Some(hash) {
         let _ = p.files.fetch_add(1, .Relaxed)
         return .Some(Hashed { hash, id })
     }
-    let whole = full || size <= 2 * PART
+    let whole = how == .Whole || size <= 2 * PART
+    let part = if how == .Spots { SPOT } else { PART }
     let f = Win.create_file(name, 0x8000_0000, SHARE_ALL, .None, OPEN_EXISTING, if whole { 0x0800_0000 } else { 0x1000_0000 }, 0)
     if f == INVALID_HANDLE { return .None }
     defer close_handle(f)
     let h = std.hash.Blake3.new()
-    let buf = std.Vec.zeroed_u8(if full { std.num.min(size, READ_BUF) } else { PART })
-    let spots: Vec<u64> = if whole { [0] } else { [0, (size - PART) / 2, size - PART] }
+    let buf = std.Vec.zeroed_u8(if how == .Whole { std.num.min(size, READ_BUF) } else { part })
+    let spots: Vec<u64> = if whole { [0] } else if how == .Spots { [(size - SPOT) / (SPOTS - 1) * k for k in 0..SPOTS] } else { [0, (size - PART) / 2, size - PART] }
+    if how == .Spots && !whole { spots[SPOTS - 1] = size - SPOT }
     for at in spots {
         let pos: i64 = 0
         if at > 0 && Win.seek(f, at.to_i64(), mut pos, 0) == 0 { return .None }
-        let left = if whole { size } else { PART }
+        let left = if whole { size } else { part }
         while left > 0 {
             if p.cancelled() { return .None }
             let got: u32 = 0
@@ -429,7 +443,7 @@ fn hash_file(path: str, size: u64, full: bool, saved: Known, p: Progress) -> Opt
     let hash = h.finish()
     // Keep it only if nobody wrote to the file meanwhile. One small append per record, so workers never mix.
     let after = FileInfo {}
-    if saved.file != INVALID_HANDLE && known && Win.file_info(f, mut after) != 0 && file_key(after, full) == key {
+    if saved.file != INVALID_HANDLE && known && Win.file_info(f, mut after) != 0 && file_key(after, how) == key {
         let rec: Vec<u8> = Vec.with_capacity(REC)
         for k in 0..16 { rec.push(key[k]) }
         for k in 0..32 { rec.push(hash[k]) }

@@ -379,7 +379,7 @@ fn delete_panel(s: App, live: Live, mut v: ui.View<Msg>) {
     let n = live.del.counts().files
     let at = live.work.bytes.load(.Relaxed)
     let what = if s.del_compare { "Comparing, then deleting copies" } else if s.del_recycles { "Moving to the Recycle Bin" } else { "Deleting" }
-    let count = if s.del_compare { "${fmt_count(n)} of ${fmt_count(s.del_total.count)} files · ${fmt_size(std.num.min(at, s.del_work))} of ${fmt_size(s.del_work)} compared" } else { "${fmt_count(std.num.min(at, s.del_work))} of ${fmt_count(s.del_work)} files" }
+    let count = if s.del_compare && s.dup_likely && !s.del_whole { "${fmt_count(n)} of ${fmt_count(s.del_total.count)} files" } else if s.del_compare { "${fmt_count(n)} of ${fmt_count(s.del_total.count)} files · ${fmt_size(std.num.min(at, s.del_work))} of ${fmt_size(s.del_work)} compared" } else { "${fmt_count(std.num.min(at, s.del_work))} of ${fmt_count(s.del_work)} files" }
     let left = time_left(ms, f)
     v.col("deleting", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: STATUS_H + 16.0 }, style: v.style(ui.Style { blocks_input: false }) }) { mut v =>
         v.col("card", ui.Box { w: .Fixed(480.0), h: .Hug, gap: 8.0, pad: ui.Insets.xy(20.0, 16.0), style: v.style(ui.Style { overlay: true, bg: .Some(rgb(RAISED)), radius: 20.0, shadow_blur: 28.0, shadow_dy: 8.0, shadow_alpha: 0.43 }) }) { mut v =>
@@ -590,7 +590,10 @@ fn dialog(s: App, t: Tree, mut v: ui.View<Msg>) {
                         if risky > 0 {
                             v.col("risk", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(12.0, 8.0), style: v.style(ui.Style { bg: .Some(mix(CARD, WARN, 0.12)), radius: 12.0 }) }) { mut v => note(mut v, "t", "${fmt_count(risky)} of them are in program, game or system folders. Deleting them can stop those apps from working.", 14.0, WARN) }
                         }
-                        if s.tab is .Duplicates && items.any({ i => s.dup_files.contains(i) }) { note(mut v, "same", "Each one is first compared with the copy that stays. One of each content is always kept.", 14.0, WEAK) }
+                        if s.tab is .Duplicates && items.any({ i => s.dup_files.contains(i) }) {
+                            note(mut v, "same", if s.dup_likely && !s.del_whole { "Each one is first compared with the copy that stays: files up to 16 MB in full, bigger ones at $SPOTS spots, so a small difference can be missed." } else { "Each one is first compared with the copy that stays. One of each content is always kept." }, 14.0, WEAK)
+                            if s.dup_likely { tick_item(mut v, "whole", "Compare every byte (slow for big files)", s.del_whole, .CompareWhole) }
+                        }
                         // Every item, name then folder, in a scrolling well.
                         v.col("well", ui.Box { w: .Fixed(440.0), h: .Hug, pad: ui.Insets.xy(12.0, 8.0), style: v.style(ui.Style { bg: .Some(rgb(PANEL)), radius: 12.0 }) }) { mut v =>
                             v.stack("fit", ui.Box { w: .Fixed(416.0), h: .Fixed(std.num.min<u64>(items.len(), 5).to_f32() * ROW_H), style: v.style(ui.Style { clip_children: true }) }) { mut v =>

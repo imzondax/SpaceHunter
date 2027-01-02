@@ -233,6 +233,29 @@ test "likely duplicates: listed by name and size, but only real copies are delet
     }
 }
 
+/// A file of `size` ones with a two at `at` passes as a copy of one without it.
+fn passes(d: str, size: u64, at: u64, how: Check) -> bool needs { Win, std.sys.Fs } fails { std.sys.IoError } {
+    let b: Vec<u8> = Vec.filled(size, 1)
+    b[at] = 2
+    std.sys.Fs.write("$d\\x", b)?
+    let staying: Map<str, Vec<Hashed>> = Map.new()
+    not_a_copy("$d\\x", "$d\\keep$size", size, how, Known.open(.None), mut staying, Progress.new()) == ""
+}
+
+test "big copies are checked at spots, small ones in full" {
+    provide { std.sys.Host, Win, std.tasks.PoolTasks } {
+        let d = fixture("spots")?
+        let big = WHOLE_MAX + 1_000_000
+        put("$d\\keep$big", 1, big)?
+        put("$d\\keep50000", 1, 50_000)?
+        for at in [0u64, big - 1, (big - 65_536) / 15 * 7 + 5] { assert !passes(d, big, at, .Spots)? }
+        assert passes(d, big, 100_000, .Spots)? && !passes(d, big, 100_000, .Whole)? // between two spots: only a full read sees it
+        for at in [0u64, 20_000, 49_999] { assert !passes(d, 50_000, at, .Spots)? }
+        assert check_bytes(big, .Spots) == 1_048_576 && check_bytes(big, .Whole) == big && check_bytes(50_000, .Spots) == 50_000
+        std.sys.Fs.remove_tree(d)?
+    }
+}
+
 test "cleanup finds only old regenerable files" {
     provide { std.sys.Host, Win, std.tasks.PoolTasks } {
         let d = fixture("clean")?
