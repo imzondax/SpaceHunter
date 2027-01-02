@@ -1,13 +1,14 @@
-; SpaceHunter, KG Tech
+; SpaceHunter, ZNDX Software
 ; Build spacehunter.exe first, then: ISCC installer.iss
 ; The same as VERSION in update.blood
 #define Preview "0.1.0"
 
 [Setup]
+; Never change this: it is how an update finds the installed program.
 AppId=no.kgtech.spacehunter
 AppName=SpaceHunter
 AppVersion={#Preview}
-AppPublisher=KG Tech
+AppPublisher=ZNDX Software
 AppPublisherURL=https://github.com/imzondax/SpaceHunter
 VersionInfoVersion=0.1.0.10
 ; Per user, without administrator rights.

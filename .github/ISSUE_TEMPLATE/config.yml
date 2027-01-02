@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security problem
+    url: https://github.com/imzondax/SpaceHunter/security/advisories/new
+    about: Only the developer sees it. Please do not report security problems in public.

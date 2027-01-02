@@ -1,41 +1,42 @@
 <!doctype html>
+<!-- SpaceHunter, ZNDX Software -->
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>SpaceHunter: free disk space analyzer for Windows 10 and 11</title>
-<meta name="description" content="See what is filling your Windows drives. SpaceHunter is a free, fast disk space analyzer with a treemap, file search, duplicate finder and clean-up.">
+<title>SpaceHunter – Disk Space Analyzer for Windows 10 and 11</title>
+<meta name="description" content="SpaceHunter is a free disk space analyzer for Windows 10 and 11. Scan a drive, find large files and duplicates, see what grew, and free up space.">
 <link rel="canonical" href="https://imzondax.github.io/SpaceHunter/">
 <meta name="theme-color" content="#0e0e0f">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="SpaceHunter">
 <meta property="og:url" content="https://imzondax.github.io/SpaceHunter/">
-<meta property="og:title" content="SpaceHunter: free disk space analyzer for Windows">
-<meta property="og:description" content="Scans 3.2 million files and folders in about 8 seconds. Find big files and duplicates, and clean up.">
+<meta property="og:title" content="SpaceHunter – Disk Space Analyzer for Windows">
+<meta property="og:description" content="SpaceHunter is a free disk space analyzer for Windows 10 and 11. Scan a drive, find large files and duplicates, see what grew, and free up space.">
 <meta property="og:image" content="https://imzondax.github.io/SpaceHunter/images/social.png">
 <meta property="og:image:width" content="1280">
 <meta property="og:image:height" content="640">
-<meta property="og:image:alt" content="SpaceHunter showing folders as circles, sized by how much space they use">
+<meta property="og:image:alt" content="SpaceHunter, a disk space analyzer for Windows, by ZNDX Software, with folders shown as circles">
 <meta name="twitter:card" content="summary_large_image">
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"SoftwareApplication","name":"SpaceHunter","description":"Free disk space analyzer for Windows with a treemap, file search, duplicate finder and clean-up.","url":"https://imzondax.github.io/SpaceHunter/","image":"https://imzondax.github.io/SpaceHunter/images/social.png","screenshot":["https://imzondax.github.io/SpaceHunter/images/map.webp","https://imzondax.github.io/SpaceHunter/images/treemap.webp","https://imzondax.github.io/SpaceHunter/images/duplicates.webp"],"downloadUrl":"https://github.com/imzondax/SpaceHunter/releases/latest","softwareVersion":"0.1.0","applicationCategory":"UtilitiesApplication","operatingSystem":"Windows 10, Windows 11","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"}}
+{"@context":"https://schema.org","@type":"SoftwareApplication","name":"SpaceHunter","description":"SpaceHunter is a free disk space analyzer for Windows 10 and 11. Scan a drive, find large files and duplicates, see what grew, and free up space.","url":"https://imzondax.github.io/SpaceHunter/","image":"https://imzondax.github.io/SpaceHunter/images/social.png","screenshot":["https://imzondax.github.io/SpaceHunter/images/map.webp","https://imzondax.github.io/SpaceHunter/images/treemap.webp","https://imzondax.github.io/SpaceHunter/images/duplicates.webp"],"downloadUrl":"https://github.com/imzondax/SpaceHunter/releases/latest","softwareVersion":"0.1.0","applicationCategory":"UtilitiesApplication","operatingSystem":"Windows 10, Windows 11","publisher":{"@type":"Organization","name":"ZNDX Software","logo":"https://imzondax.github.io/SpaceHunter/zndx.svg"},"featureList":["Map and treemap of folder sizes","Search by name, size, type and age","Duplicate finder","Clean-up of temporary files and caches","Snapshots that show what grew","CSV, JSON and HTML export","Command line"],"offers":{"@type":"Offer","price":"0","priceCurrency":"USD"}}
 </script>
 <link rel="icon" href="icon.png" type="image/png">
-<link rel="preload" as="image" href="images/map.webp" fetchpriority="high">
+<link rel="preload" as="image" href="images/map.webp" imagesrcset="images/map-800.webp 800w, images/map.webp 1400w" imagesizes="(max-width: 1280px) calc(100vw - 40px), 1240px" fetchpriority="high">
 <link rel="stylesheet" href="site.css">
 </head>
 <body>
-<nav class="bar wrap" aria-label="Main"><a class="name" href="./"><img src="icon.png" width="28" height="28" alt="">SpaceHunter</a><a href="#speed">Speed</a><a class="keep" href="preview.html">Preview</a><a href="#questions">Questions</a><a href="https://github.com/imzondax/SpaceHunter">GitHub</a></nav>
+<nav class="bar wrap" aria-label="Main"><a class="name" href="./"><img src="icon-56.png" width="28" height="28" alt="">SpaceHunter</a><a href="#features">Features</a><a href="#speed">Speed</a><a class="keep" href="preview.html">Preview</a><a href="#questions">Questions</a><a href="https://github.com/imzondax/SpaceHunter">GitHub</a></nav>
 <main>
 <section class="hero wrap">
-  <h1>See what is filling your drives</h1>
-  <p>SpaceHunter is a free disk space analyzer for Windows. Scan a drive, spot the big folders, find duplicates and clean up. Built in <a href="https://github.com/anomalyco/blood">Blood</a>, a modern programming language, for maximum speed.</p>
+  <h1><small>SpaceHunter – Disk Space Analyzer for Windows</small> See what is filling your drives</h1>
+  <p>For anyone with a full PC. Scan a drive, find the large files and duplicates, and free up space. It is free and needs no account.</p>
   <div class="get">
     <a class="button" id="download" href="https://github.com/imzondax/SpaceHunter/releases/latest">Download for Windows</a>
-    <a class="button quiet" href="preview.html">See every screen</a>
+    <a class="button quiet" href="https://github.com/imzondax/SpaceHunter">View on GitHub</a>
   </div>
   <p class="meta"><span id="version">Version 0.1.0</span> for 64-bit Windows 10 and 11<span id="count" hidden><strong id="number"></strong> <span id="word">downloads</span>, updates included</span></p>
-  <img class="shot" src="images/map.webp" width="1400" height="860" fetchpriority="high" alt="A scanned folder in SpaceHunter: a list of folders with sizes, and a map where each folder is a circle sized by the space it uses">
+  <img class="shot" src="images/map.webp" srcset="images/map-800.webp 800w, images/map.webp 1400w" sizes="(max-width: 1280px) calc(100vw - 40px), 1240px" width="1400" height="860" fetchpriority="high" alt="A scanned folder in SpaceHunter: a list of folders with sizes, and a map where each folder is a circle sized by the space it uses">
 </section>
 
 <section class="wrap" id="speed">
@@ -60,30 +61,50 @@
     <div class="tile"><h3>A big hard disk</h3><p class="soft">7.1 TB in 1.1 million files and folders took 13.6 s, by reading the drive's NTFS index. Comparing contents on a disk like this can take hours.</p></div>
   </div>
   <p class="soft small" style="margin-top:22px;max-width:none">Version 0.1.0 on 2 January 2027. Ryzen 7 9800X3D, 32 GB memory, WD Black SN850X; the hard disk is a Seagate ST8000DM004. Medians of 2 to 6 runs with files already in Windows' cache, except PowerShell, the first contents comparison and the hard disk, which ran once. Your times will differ.</p>
+  <details><summary>Repeat the scan test yourself</summary><p>Run these in PowerShell, in the folder with spacehunter.exe. Run each one twice, so the files are in Windows' cache. The search and likely-duplicate times were measured inside the program, so there is no command for them.</p>
+<pre tabindex="0"><code>Measure-Command { .\spacehunter.exe --path C:\Windows --top 1 }
+Measure-Command { .\spacehunter.exe --path C:\Windows --dupes --top 1 }
+Measure-Command { robocopy C:\Windows C:\none /L /E /NFL /NDL /NJH /XJ /R:0 }
+Measure-Command { cmd /c "dir /s /a C:\Windows > nul 2>&1" }
+Measure-Command { Get-ChildItem C:\Windows -Recurse -Force -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum }</code></pre></details>
 </section>
 
-<section class="wrap">
-  <div class="head"><h2>From “disk full” to free space</h2></div>
-  <div class="grid two">
-    <div class="tile"><h3>Map and treemap</h3><p class="soft">Folders as circles, or every big file as a tile. Double-click to go deeper.</p></div>
-    <div class="tile"><h3>File search</h3><p class="soft">Filter by name, size, type and age. Find the 20 GB video you forgot.</p></div>
-    <div class="tile"><h3>Duplicate finder</h3><p class="soft">Compares a copy with the one that stays before deleting it. Files over 16 MB are checked at 16 spots, or byte by byte if you ask.</p></div>
-    <div class="tile"><h3>Clean-up</h3><p class="soft">Old temporary files, browser caches, crash dumps and developer caches go to the Recycle Bin.</p></div>
+<section class="wrap" id="features">
+  <div class="head"><h2>Find it, understand it, free it</h2><p class="soft">Every screen is shown in the <a href="preview.html">SpaceHunter preview</a>.</p></div>
+  <div class="grid three">
+    <div class="tile"><h3>See the big folders at once</h3><p class="soft">A map shows folders as circles. A treemap shows large files as tiles, coloured by type. Double-click to go deeper.</p></div>
+    <div class="tile"><h3>Find large and old files</h3><p class="soft">Search by name, size, type and age, then sort the list and deal with many files together.</p></div>
+    <div class="tile"><h3>Remove duplicates with care</h3><p class="soft">A copy is compared with the one that stays before it is deleted. Files over 16 MB are checked at 16 spots, or byte by byte if you ask.</p></div>
+    <div class="tile"><h3>Clean up leftovers</h3><p class="soft">Temporary files, browser caches, crash dumps and developer caches untouched for a week go to the Recycle Bin.</p></div>
+    <div class="tile"><h3>See what grew</h3><p class="soft">SpaceHunter can save folder sizes after each scan. Compare with an earlier scan to see what grew, shrank or appeared.</p></div>
+    <div class="tile"><h3>Export or automate</h3><p class="soft">Save a scan as CSV, JSON or an HTML report, or run scans from the <a href="https://github.com/imzondax/SpaceHunter#command-line">command line</a>.</p></div>
   </div>
-  <p style="margin-top:26px"><a href="preview.html">See all of them in the preview</a></p>
+</section>
+
+<section class="wrap" id="how">
+  <h2>How it works</h2>
+  <ol class="grid three steps">
+    <li class="tile"><h3>Pick a drive or folder</h3><p class="soft">Press Scan. Network folders work too.</p></li>
+    <li class="tile"><h3>Follow the big circles</h3><p class="soft">Open the largest folder, then the largest inside it, until you find what takes the space.</p></li>
+    <li class="tile"><h3>Choose what goes</h3><p class="soft">Move files to the Recycle Bin or delete them for good. SpaceHunter asks before a permanent delete.</p></li>
+  </ol>
 </section>
 
 <section class="wrap" id="questions">
   <h2>Questions</h2>
-  <details><summary>Is it free?</summary><p>Yes. There is no account and there are no ads.</p></details>
-  <details><summary>Why does Windows warn me when I install it?</summary><p>The installer is not signed yet. If you downloaded it from the GitHub page linked here, choose More info, then Run anyway. GitHub lists a SHA-256 checksum for each file, so you can compare.</p></details>
-  <details><summary>Does it send my file names anywhere?</summary><p>No. Scans stay on your PC. The program contacts GitHub when it starts, to ask for a newer version, and downloads one only if you say yes.</p></details>
+  <details><summary>What is taking up space on my C drive?</summary><p>Scan C: and open the map. The biggest circle is the biggest folder; double-click it to look inside. The Breakdown tab shows the same space by file type.</p></details>
+  <details><summary>How do I find large files in Windows 11?</summary><p>Scan the drive and open the Files tab. The largest files are at the top, and “Over 1 GB” and “Untouched for a year” narrow the list.</p></details>
+  <details><summary>Is it safe to delete duplicate files?</summary><p>SpaceHunter always keeps one copy of each. For files over 16 MB it compares 16 spots by default, so a small difference can be missed. Tick “Compare every byte” for anything you can't replace.</p></details>
   <details><summary>Can I get deleted files back?</summary><p>Files moved to the Recycle Bin can be restored until it is emptied. A permanent delete can't be undone, so check the list before you say yes.</p></details>
-  <details><summary>Do I need administrator rights?</summary><p>No. Running as administrator lets it read the index of NTFS drives directly, which makes scans of whole drives faster.</p></details>
+  <details><summary>Is it an alternative to WinDirStat or WizTree?</summary><p>It does the same main job: scan a drive and show what takes the space. We have not compared speed with them, only with the tools built into Windows.</p></details>
+  <details><summary>Is it free?</summary><p>Yes. There is no account and there are no ads. The source code is public, but no license has been chosen yet.</p></details>
+  <details><summary>Does it send my file names anywhere?</summary><p>No. Scans stay on your PC. The program contacts GitHub when it starts, to ask for a newer version, and downloads one only if you say yes.</p></details>
+  <details><summary>Do I need administrator rights?</summary><p>No. As administrator it can read the index of an NTFS drive directly instead of listing every folder.</p></details>
+  <details><summary>Why does Windows warn me when I install it?</summary><p>The installer is not signed yet. If you downloaded it from the GitHub page linked here, choose More info, then Run anyway. GitHub lists a SHA-256 checksum for each file, so you can compare.</p></details>
   <details><summary>How finished is it?</summary><p>This is the first official version. The file dialogs, emptying the Recycle Bin and dropping a folder on the window have had little testing. Please <a href="https://github.com/imzondax/SpaceHunter/issues">report what breaks</a>.</p></details>
 </section>
 </main>
-<footer class="wrap"><span>SpaceHunter, written in <a href="https://github.com/anomalyco/blood">Blood</a></span><a href="https://github.com/imzondax/SpaceHunter">Source code</a><a href="https://github.com/imzondax/SpaceHunter/releases">All versions</a><a href="https://github.com/imzondax/SpaceHunter/issues">Report a problem</a></footer>
+<footer class="wrap"><span><img src="zndx.svg" width="120" height="47" alt="ZNDX Software" loading="lazy">© 2027 ZNDX Software. Written in <a href="https://github.com/anomalyco/blood">Blood</a>.</span><a href="https://github.com/imzondax/SpaceHunter">SpaceHunter source code on GitHub</a><a href="https://github.com/imzondax/SpaceHunter/releases">All versions</a><a href="https://github.com/imzondax/SpaceHunter/issues">Report a problem</a></footer>
 <script>
 // Plays the measured times at their real speed.
 const race = document.getElementById('race');

@@ -28,5 +28,5 @@ Package {
             libs: ["ntdll", "kernel32", "advapi32", "shell32", "comctl32", "dwmapi", "ole32", "user32", "dxguid", "uuid", "urlmon"]
         }
     }
-    windows: Windows { icon: "icon.ico", product: "SpaceHunter", description: "Superfast storage analyzer", company: "KG Tech", copyright: "KG Tech" }
+    windows: Windows { icon: "icon.ico", product: "SpaceHunter", description: "Superfast storage analyzer", company: "ZNDX Software", copyright: "ZNDX Software" }
 }

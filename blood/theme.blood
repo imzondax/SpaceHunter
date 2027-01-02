@@ -1,4 +1,4 @@
-/// Shared look of SpaceHunter (KG Tech): palette, fonts, spacing and the small controls every view is built from.
+/// Shared look of SpaceHunter (ZNDX Software): palette, fonts, spacing and the small controls every view is built from.
 /// Style values live here and nowhere else. See DESIGN.md.
 namespace spacehunter
 
